@@ -50,17 +50,63 @@ namespace {
   if (hipStreamSynchronize(stream) != hipSuccess) return;
   static std::atomic<std::uint64_t> printed{0};
   std::uint32_t shown = 0;
+  std::size_t poison_count = 0, poison_first = 0, poison_last = 0;
   for (std::size_t i = 0; i < n; ++i) {
     const float v = buf[i];
     if (std::isnan(v) || std::isinf(v) || v > 1e30f || v < -1e30f) {
-      if (printed.fetch_add(1) < 128)
+      if (poison_count == 0)
+        poison_first = i;
+      poison_last = i;
+      ++poison_count;
+      if (printed.fetch_add(1) < 128 && shown < 4) {
+        std::uint32_t bits = 0;
+        __builtin_memcpy(&bits, &v, 4);
         std::fprintf(stderr,
-                     "[gufo-nan] site=%s layer=%u ntok=%u elem=%zu val=%g\n",
-                     site, layer, ntok, i, static_cast<double>(v));
-      if (++shown >= 4) break;
+                     "[gufo-nan] site=%s layer=%u ntok=%u elem=%zu val=%g "
+                     "bits=%08x\n",
+                     site, layer, ntok, i, static_cast<double>(v), bits);
+      }
+      ++shown;
     }
   }
+  if (poison_count != 0)
+    std::fprintf(stderr,
+                 "[gufo-nan] extent site=%s layer=%u ntok=%u n=%zu count=%zu "
+                 "first=%zu last=%zu\n",
+                 site, layer, ntok, n, poison_count, poison_first,
+                 poison_last);
   std::fflush(stderr);
+}
+
+// Count-only witness for wide passes (no per-element flood): any nonzero
+// count is a birth candidate. (diagnostic, env gated)
+[[maybe_unused]] void HostWidePoison(const float* d, std::size_t n,
+                                     const char* site, std::uint32_t layer,
+                                     std::uint32_t ntok, hipStream_t stream) {
+  static const bool on =
+      HostNanTrace() && std::getenv("GUFO_NAN_WIDE") != nullptr;
+  if (!on || d == nullptr || n == 0) return;
+  static std::vector<float> buf;
+  const std::size_t cap = 1U << 20;  // first 1M floats per call
+  const std::size_t take = n < cap ? n : cap;
+  buf.resize(take);
+  if (hipMemcpyAsync(buf.data(), const_cast<float*>(d), take * sizeof(float),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess)
+    return;
+  if (hipStreamSynchronize(stream) != hipSuccess) return;
+  std::size_t poison_count = 0;
+  for (std::size_t i = 0; i < take; ++i) {
+    const float v = buf[i];
+    if (std::isnan(v) || std::isinf(v))
+      ++poison_count;
+  }
+  if (poison_count != 0) {
+    std::fprintf(stderr,
+                 "[gufo-nan] wide site=%s layer=%u ntok=%u taken=%zu "
+                 "count=%zu\n",
+                 site, layer, ntok, take, poison_count);
+    std::fflush(stderr);
+  }
 }
 
 // The module-installable inject layout policy (hc_window_ops.hpp), if any.
@@ -2101,6 +2147,11 @@ int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,
 
 const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
                               std::uint32_t k) const {
+  // Experiment: with the cache disabled every consumer requantizes the live
+  // rows, so no pass can read Q8 data whose source was rewritten.
+  static const bool no_cache = std::getenv("GSQ_NO_Q8CACHE") != nullptr;
+  if (no_cache)
+    return nullptr;
   for (const ReadyRows* r : {&xn_q8_ready_, &mixed_q8_ready_}) {
     if (r->src != nullptr && r->src == x && r->n == n_tokens && r->k == k) {
       return r->data;
@@ -2743,13 +2794,81 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      bool no_f32) const {
   const Config& c = config();
   mixed_q8_ready_ = {};  // `mixed` is rewritten below
+  // Witness sequence: the mixer call index labels in/out scans; a poisoned
+  // input here predates this mixer, a clean input with a poisoned mixed does
+  // not. (diagnostic, env gated)
+  static std::atomic<std::uint32_t> mix_seq{0};
+  const std::uint32_t mix_id = mix_seq.fetch_add(1);
+  if (HostNanTrace()) {
+    HostNanScan(res, static_cast<std::size_t>(n_tokens) * c.HcDim(),
+                "mix_in_res", mix_id, n_tokens, stream_);
+    HostNanScan(s_.xn, static_cast<std::size_t>(n_tokens) * c.HcDim(),
+                "mix_in_xn", mix_id, n_tokens, stream_);
+    if (n_tokens <= 8 && (inject != nullptr || mix_id > 700)) {
+      const auto off = [](const void* base, const void* p) {
+        return static_cast<long long>(static_cast<const char*>(p) -
+                                      static_cast<const char*>(base));
+      };
+      std::fprintf(stderr,
+                   "[gufo-nan] site=ptr_probe mix=%u res=%p xn=%p mixed=%p "
+                   "inject=%p block=%p off_xn_res=%lld off_mixed=%lld "
+                   "off_inj=%lld normed=%d\n",
+                   mix_id, (const void*)res, (const void*)s_.xn,
+                   (const void*)mixed, (const void*)inject,
+                   (const void*)s_.block_out, off(s_.xn, res),
+                   off(s_.xn, mixed), off(s_.xn, inject), normed ? 1 : 0);
+      std::fflush(stderr);
+    }
+    // Sample the fused inject weight matrix itself (env gated separately):
+    // a load-time poison shows a fixed NaN mask with a fixed count ratio.
+    if (std::getenv("GUFO_NAN_W") != nullptr && n_tokens <= 8 &&
+        inject != nullptr && !m.inject.empty() &&
+        m.inject.type == GgmlType::kF32) {
+      const std::size_t w = static_cast<std::size_t>(m.inject.rows) *
+                            m.inject.cols * m.inject.experts;
+      const std::size_t take = w < (8U << 20) ? w : (8U << 20);
+      static std::vector<float> wbuf;
+      wbuf.resize(take);
+      if (hipMemcpyAsync(wbuf.data(), const_cast<float*>(m.inject.f32()),
+                         take * sizeof(float), hipMemcpyDeviceToHost,
+                         stream_) == hipSuccess &&
+          hipStreamSynchronize(stream_) == hipSuccess) {
+        std::size_t hits = 0, shown = 0, first = 0;
+        for (std::size_t i = 0; i < take; i += 997) {
+          const float v = wbuf[i];
+          if (std::isnan(v) || std::isinf(v)) {
+            if (hits == 0)
+              first = i;
+            ++hits;
+            if (shown < 4) {
+              std::fprintf(stderr,
+                           "[gufo-nan] site=mix_w_inject mix=%u ntok=%u "
+                           "elem=%zu val=%g\n",
+                           mix_id, n_tokens, i, static_cast<double>(v));
+              ++shown;
+            }
+          }
+        }
+        if (hits != 0)
+          std::fprintf(stderr,
+                       "[gufo-nan] extent site=mix_w_inject mix=%u ntok=%u "
+                       "n=%zu sampled_every=997 count=%zu first=%zu\n",
+                       mix_id, n_tokens, w, hits, first);
+        std::fflush(stderr);
+      }
+    }
+  }
   if (pending_combine_.mixer != nullptr) {
     const PendingCombine p = pending_combine_;
     pending_combine_ = {};
     const bool fused_inject = inject != nullptr && !m.inject.empty() &&
                               m.inject.type == GgmlType::kF32;
-    if (normed && p.mixer == &m && p.res == res && p.n == n_tokens &&
-        !half_only && !no_f32) {
+    // EXPERIMENT GSQ_NO_PENDING_FUSE: kill the whole pending path.
+    const bool no_fuse = std::getenv("GSQ_NO_PENDING_FUSE") != nullptr;
+    if (no_fuse) {
+      // Fall through to the generic (non-fused) mix below.
+    } else if (normed && p.mixer == &m && p.res == res &&
+               p.n == n_tokens && !half_only && !no_f32) {
       // The combine, both projections, SiLU and the epilogue in one launch,
       // with the outputs and producer-written Q8_1 rows of the kernels below.
       const HcFusedMix mix{
@@ -2786,13 +2905,33 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       inject_parts_ =
           HcPartsPolicy(n_tokens, c.hidden_size, fused_inject,
                         fused_inject ? HcInjectParts(c.hidden_size) : 1);
-      return inject == nullptr || m.inject.empty() || fused_inject ||
-             Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
+      const bool fused_ok = inject == nullptr || m.inject.empty() ||
+                            fused_inject ||
+                            Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
+      HostWidePoison(mixed, static_cast<std::size_t>(n_tokens) * c.hidden_size,
+                     "wide_out_mixed", mix_id, n_tokens, stream_);
+      if (inject != nullptr)
+        HostWidePoison(inject,
+                       static_cast<std::size_t>(n_tokens) * c.hc_count *
+                           inject_parts_,
+                       "wide_out_inject", mix_id, n_tokens, stream_);
+      if (HostNanTrace()) {
+        HostNanScan(mixed, static_cast<std::size_t>(n_tokens) * c.hidden_size,
+                    "mix_out_mixed", mix_id, n_tokens, stream_);
+        if (inject != nullptr)
+          HostNanScan(inject,
+                      static_cast<std::size_t>(n_tokens) * c.hc_count *
+                          inject_parts_,
+                      "mix_out_inject", mix_id, n_tokens, stream_);
+      }
+      return fused_ok;
     }
     // Another mixer follows after all: run the combine Combine left.
     HcCombineQ8_1(p.res, p.block_out, p.inject, p.inject_parts, p.gamma, p.xn,
                   p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_);
   }
+
+
   // Without `normed` this mixer's grouped norm of res is computed here (F32);
   // otherwise the previous combine produced it, as F16 plus tiled Q8 on the
   // wide route or as F32 in s_.xn (with its Q8_1 rows on a decode batch).
@@ -2845,6 +2984,19 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         return false;
       }
     }
+  }
+  // Witness the gate path: `lo` after the down projection + SiLU, and
+  // hc_gate after the up projection. With a clean xn, poison first in `lo`
+  // points at the down GEMM (or stale cached rows), in hc_gate at the up.
+  // (diagnostic, env gated)
+  if (HostNanTrace() && !xn_half_) {
+    if (!normed)
+      HostNanScan(s_.xn, static_cast<std::size_t>(n_tokens) * c.HcDim(),
+                  "mix_mid_xn", mix_id, n_tokens, stream_);
+    HostNanScan(s_.lo, static_cast<std::size_t>(n_tokens) * c.hc_low_rank,
+                "mix_mid_lo", mix_id, n_tokens, stream_);
+    HostNanScan(s_.hc_gate, static_cast<std::size_t>(n_tokens) * c.HcDim(),
+                "mix_mid_gate", mix_id, n_tokens, stream_);
   }
   const bool fused_inject =
       inject != nullptr && !m.inject.empty() && m.inject.type == GgmlType::kF32;
@@ -2941,6 +3093,22 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     if (!Dense(m.inject, xn, inject, n_tokens, error_msg)) {
       return false;
     }
+  }
+  HostWidePoison(mixed, static_cast<std::size_t>(n_tokens) * c.hidden_size,
+                 "wide_out_mixed", mix_id, n_tokens, stream_);
+  if (inject != nullptr)
+    HostWidePoison(inject,
+                   static_cast<std::size_t>(n_tokens) * c.hc_count *
+                       inject_parts_,
+                   "wide_out_inject", mix_id, n_tokens, stream_);
+  if (HostNanTrace()) {
+    HostNanScan(mixed, static_cast<std::size_t>(n_tokens) * c.hidden_size,
+                "mix_out_mixed", mix_id, n_tokens, stream_);
+    if (inject != nullptr)
+      HostNanScan(inject,
+                  static_cast<std::size_t>(n_tokens) * c.hc_count *
+                      inject_parts_,
+                  "mix_out_inject", mix_id, n_tokens, stream_);
   }
   return true;
 }
@@ -4461,6 +4629,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                   "gdn_inject", il, n, stream_);
       if (HostNanTrace()) {
         fprintf(stderr,
+                "[gufo-nan] site=env_probe no_q8=%d no_fuse=%d\n",
+                std::getenv("GSQ_NO_Q8CACHE") != nullptr ? 1 : 0,
+                std::getenv("GSQ_NO_PENDING_FUSE") != nullptr ? 1 : 0);
+      }
+      if (false) {
+        std::fprintf(stderr,
                 "[gufo-nan] site=parts_probe layer=%u ntok=%u parts=%u "
                 "scalar=%u vec4=%u\n",
                 il, n, inject_parts_, HcInjectParts(c.hidden_size),

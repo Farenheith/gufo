@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "gufo/ext/registry.hpp"
+#include "src/models/qwen38_flash_next/hc_window_ops.hpp"
 #include "src/cli/extension/store.hpp"
 #include "src/core/platform/module.hpp"
 
