@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -27,8 +28,58 @@
 
 #include "qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/hc_window_ops.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
+namespace {
+// Synchronous NaN witness for decode-sized passes (diagnostic, env gated).
+[[maybe_unused]] bool HostNanTrace() {
+  static const bool on = std::getenv("GUFO_NAN_HOST") != nullptr;
+  return on;
+}
+[[maybe_unused]] void HostNanScan(const float* d, std::size_t n,
+                                  const char* site, std::uint32_t layer,
+                                  std::uint32_t ntok, hipStream_t stream) {
+  static const bool on = HostNanTrace();
+  if (!on || d == nullptr || n == 0 || ntok > 64) return;
+  static std::vector<float> buf;
+  buf.resize(n);
+  if (hipMemcpyAsync(buf.data(), const_cast<float*>(d), n * sizeof(float),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess)
+    return;
+  if (hipStreamSynchronize(stream) != hipSuccess) return;
+  static std::atomic<std::uint64_t> printed{0};
+  std::uint32_t shown = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const float v = buf[i];
+    if (std::isnan(v) || std::isinf(v) || v > 1e30f || v < -1e30f) {
+      if (printed.fetch_add(1) < 128)
+        std::fprintf(stderr,
+                     "[gufo-nan] site=%s layer=%u ntok=%u elem=%zu val=%g\n",
+                     site, layer, ntok, i, static_cast<double>(v));
+      if (++shown >= 4) break;
+    }
+  }
+  std::fflush(stderr);
+}
+
+// The module-installable inject layout policy (hc_window_ops.hpp), if any.
+// With no policy registered this returns `default_parts` untouched, so the
+// host behavior is byte-identical to before the seam existed.
+[[maybe_unused]] std::uint32_t HcPartsPolicy(std::uint32_t n_tokens,
+                                             std::uint32_t hidden_size,
+                                             bool fused_inject,
+                                             std::uint32_t default_parts) {
+  const auto* ops =
+      GetHcWindowOps("qwen38_flash_next");  // this executor's model id
+  if (ops == nullptr)
+    return default_parts;
+  const std::uint32_t chosen =
+      ops->choose_parts(n_tokens, hidden_size, fused_inject ? 1 : 0,
+                        default_parts);
+  return chosen != 0 ? chosen : default_parts;
+}
+}  // namespace
 namespace {
 
 using core::GgmlType;
@@ -2732,7 +2783,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       q8t_src_ = nullptr;
       half_src_ = nullptr;
       mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
-      inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+      inject_parts_ =
+          HcPartsPolicy(n_tokens, c.hidden_size, fused_inject,
+                        fused_inject ? HcInjectParts(c.hidden_size) : 1);
       return inject == nullptr || m.inject.empty() || fused_inject ||
              Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
     }
@@ -2808,9 +2861,20 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   half_only = half_only && !separate_inject;
   no_f32 = no_f32 && !separate_inject;
   const float* xn = s_.xn;
-  const bool vectorized =
+  bool vectorized =
       xn_half_ ||
       (MatrixRows(n_tokens) && c.hc_count == 4 && c.hidden_size % 4 == 0);
+  // A module's layout policy (hc_window_ops.hpp) outranks the vectorized
+  // epilogue: whatever parts it chooses, the epilogue that writes them must
+  // match, and only the scalar one can emit the canonical row layout.
+  const std::uint32_t policy_parts = HcPartsPolicy(
+      n_tokens, c.hidden_size, fused_inject,
+      fused_inject ? (vectorized ? HcInjectPartsVec4(c.hidden_size)
+                                  : HcInjectParts(c.hidden_size))
+                   : 1);
+  if (policy_parts != 0 && fused_inject &&
+      policy_parts != HcInjectPartsVec4(c.hidden_size))
+    vectorized = false;
   // `mixed` is being rewritten: whatever the input caches held of it is
   // stale. The wide F16 route also emits the F16 and tiled Q8 copies the
   // projections that follow read.
@@ -2861,9 +2925,11 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
     }
   }
-  inject_parts_ = fused_inject ? (vectorized ? HcInjectPartsVec4(c.hidden_size)
-                                             : HcInjectParts(c.hidden_size))
-                               : 1;
+  inject_parts_ = policy_parts != 0
+                      ? policy_parts
+                      : (fused_inject ? (vectorized ? HcInjectPartsVec4(c.hidden_size)
+                                                    : HcInjectParts(c.hidden_size))
+                                      : 1);
   if (separate_inject) {
     // A quantized inject projection (the draft block's) reads an F32 norm;
     // on the wide route the combine only produced F16, so norm again.
@@ -4363,6 +4429,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  embeddings_ready, checkpoints)) {
       return false;
     }
+    HostNanScan(s_.res, static_cast<std::size_t>(n) * c.HcDim(), "ple_res", il,
+                n, stream_);
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
     const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
@@ -4385,6 +4453,18 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         capture.history[capture.count] =
             checkpoint->state->linear_[il].conv_state;
         capture.tokens[capture.count++] = checkpoint->tokens;
+      }
+      HostNanScan(s_.mixed, static_cast<std::size_t>(n) * c.hidden_size,
+                  "gdn_mixed", il, n, stream_);
+      HostNanScan(s_.inject,
+                  static_cast<std::size_t>(n) * c.hc_count * inject_parts_,
+                  "gdn_inject", il, n, stream_);
+      if (HostNanTrace()) {
+        fprintf(stderr,
+                "[gufo-nan] site=parts_probe layer=%u ntok=%u parts=%u "
+                "scalar=%u vec4=%u\n",
+                il, n, inject_parts_, HcInjectParts(c.hidden_size),
+                HcInjectPartsVec4(c.hidden_size));
       }
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
                            speculative, error_msg, false, true, capture)) {
@@ -4433,6 +4513,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // next_norm is null before a PLE layer).
       Combine(s_.res, next_norm, rows, next_inject,
               il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+      HostNanScan(s_.res, static_cast<std::size_t>(rows) * c.HcDim(),
+                  "res_next", il, rows, stream_);
       return true;
     };
     if (skipped != 0) {

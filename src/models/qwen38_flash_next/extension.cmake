@@ -5,6 +5,7 @@ gufo_extension_target(
   SOURCES
     config.cpp
     continuation_layout.cpp
+    hc_window_ops.cpp
     ngram.cpp
     rope_scaling.cpp
     weights.cpp
