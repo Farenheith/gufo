@@ -42,6 +42,11 @@ namespace {
                                   std::uint32_t ntok, hipStream_t stream) {
   static const bool on = HostNanTrace();
   if (!on || d == nullptr || n == 0 || ntok > 64) return;
+  // D2H + stream-sync are illegal while capturing a graph and would invalidate
+  // the capture; scan only on eager passes and replayed (non-capturing) runs.
+  hipStreamCaptureStatus sc = hipStreamCaptureStatusNone;
+  hipStreamIsCapturing(stream, &sc);
+  if (sc == hipStreamCaptureStatusActive) return;
   static std::vector<float> buf;
   buf.resize(n);
   if (hipMemcpyAsync(buf.data(), const_cast<float*>(d), n * sizeof(float),
@@ -86,6 +91,11 @@ namespace {
   static const bool on =
       HostNanTrace() && std::getenv("GUFO_NAN_WIDE") != nullptr;
   if (!on || d == nullptr || n == 0) return;
+  // The D2H + sync below are ILLEGAL while a graph is being captured; doing
+  // them there invalidates the capture ("previous error during capture").
+  hipStreamCaptureStatus pc = hipStreamCaptureStatusNone;
+  hipStreamIsCapturing(stream, &pc);
+  if (pc == hipStreamCaptureStatusActive) return;
   static std::vector<float> buf;
   const std::size_t cap = 1U << 20;  // first 1M floats per call
   const std::size_t take = n < cap ? n : cap;
@@ -2793,6 +2803,17 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      std::string* error_msg, bool half_only,
                      bool no_f32) const {
   const Config& c = config();
+  // Canary (GSQ_CANARY): pre-fill `mixed` with the 0xFE byte pattern
+  // (0xFEFEFEFE is a NaN bit pattern distinct from the observed 0xFFFFFFFF).
+  // hipMemsetAsync is capture-legal, so it rides inside captured graphs too.
+  static const bool canary_on = std::getenv("GSQ_CANARY") != nullptr;
+  if (canary_on && n_tokens <= 8) {
+    if (hipMemsetAsync(mixed, 0xFE,
+                       static_cast<std::size_t>(n_tokens) * c.hidden_size *
+                           sizeof(float),
+                       stream_) != hipSuccess)
+      return false;
+  }
   mixed_q8_ready_ = {};  // `mixed` is rewritten below
   // Witness sequence: the mixer call index labels in/out scans; a poisoned
   // input here predates this mixer, a clean input with a poisoned mixed does
