@@ -4236,6 +4236,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   if (!RouteHints(n_tokens, error_msg)) {
     return false;
   }
+  (void)GammaFineScan("q_route");
   // Tiled batches take the WMMA route: assignments compacted by expert
   // into 16-row padded buckets, token rows narrowed to F16 once, then the
   // F16 matrix-core GEMM per (expert, row tile).
@@ -4244,6 +4245,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
                   s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
                   stream_);
+    (void)GammaFineScan("q_compact");
     // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
     // usually left them in s_.x_half already.
     if (!(half_src_ == x && half_rows_ == n_tokens &&
@@ -4284,6 +4286,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
     }
+    (void)GammaFineScan("q_gateup");
     const WeightType down_type = l.ffn_down_exps.type == GgmlType::kQ8_0
                                      ? WeightType::kQ8_0
                                      : WeightType::kQ5_1;
@@ -4302,16 +4305,19 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
     }
+    (void)GammaFineScan("q_down");
   } else {
     if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
                       n_tokens, used, error_msg)) {
       return false;
     }
+    (void)GammaFineScan("q_gated");
     // The down projection sees one (token, slot) row per expert id.
     if (!Experts(l.ffn_down_exps, s_.gate_e, s_.ids, s_.down_e, slots, 1,
                  n_tokens, error_msg)) {
       return false;
     }
+    (void)GammaFineScan("q_experts");
   }
   // The epilogue reads the shared expert's output.
   if (!JoinSide(error_msg))
