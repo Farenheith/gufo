@@ -4255,6 +4255,26 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
                   stream_);
     (void)GammaFineScan("q_compact");
+    if (std::getenv("GUFO_MOE_FINE") != nullptr) {
+      // Wide-path compaction witness: the padded total (pad_bounds[E]) is
+      // the exact high-water mark of rows_token/rows_slot writes. Anything
+      // past the arena capacity overwrites whatever VA follows the scratch.
+      std::int32_t total = -1;
+      if (hipMemcpy(&total, s_.routed_bounds + c.num_experts, sizeof(total),
+                    hipMemcpyDeviceToHost) == hipSuccess) {
+        static unsigned hc_calls = 0u;
+        if (total >= 40000 || hc_calls < 8u || (hc_calls & 511u) == 0u) {
+          std::fprintf(stderr,
+                       "[gufo-route] HOST-COMPACT n=%u slots=%u total=%d "
+                       "tok=%p slot=%p\n",
+                       n_tokens, slots, total,
+                       static_cast<void*>(s_.rows_token),
+                       static_cast<void*>(s_.rows_slot));
+          std::fflush(stderr);
+        }
+        ++hc_calls;
+      }
+    }
     // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
     // usually left them in s_.x_half already.
     if (!(half_src_ == x && half_rows_ == n_tokens &&
@@ -4905,7 +4925,7 @@ bool Executor::GammaGuard() const {
                        {
                        int shown = 0;
                        std::uint32_t q = 0;
-                       while (q < per && shown < 6) {
+                       while (q < per && shown < 14) {
                        if (now[q] == m[q]) {
                        ++q;
                        continue;
