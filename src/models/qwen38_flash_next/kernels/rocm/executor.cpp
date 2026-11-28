@@ -4528,17 +4528,38 @@ bool Executor::GammaGuard() const {
       std::string(std::getenv("GUFO_GAMMA_GUARD")) == "0";
   if (disabled)
     return false;
-  static const HcWindowOpsV1* const ops =
-      GetHcWindowOps("qwen38_flash_next");  // this executor's model id
-  if (ops == nullptr)
+  const HcWindowOpsV1* const ops_probe =
+      GetHcWindowOps("qwen38_flash_next");
+  if (gufo::mem::trip::On()) {
+    static std::atomic<long> guard_calls{0};
+    const long c = guard_calls.fetch_add(1);
+    if (c < 5) {
+      std::fprintf(stderr,
+                   "[gufo-page] GUARD-CALL #%ld ops=%p capture=%d "
+                   "layers=%zu hc=%d\n",
+                   c, reinterpret_cast<const void*>(ops_probe),
+                   0, model_->layers().size(),
+                   static_cast<int>(config().HcDim()));
+      std::fflush(stderr);
+    }
+  }
+  if (ops_probe == nullptr)
     return false;
   // Never touch the stream while a graph is capturing: the guard's copies
   // would poison the capture itself. Births happen on eager passes anyway.
   {
     hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
     (void)hipStreamGetCaptureInfo(stream_, &cs, nullptr);
-    if (cs != hipStreamCaptureStatusNone)
+    if (cs != hipStreamCaptureStatusNone) {
+      if (gufo::mem::trip::On()) {
+        static std::atomic<long> cap_rej{0};
+        if (cap_rej.fetch_add(1) < 3) {
+          std::fprintf(stderr, "[gufo-page] GUARD-CALL rejected: capturing\n");
+          std::fflush(stderr);
+        }
+      }
       return false;
+    }
   }
   const auto& layers = model_->layers();
   const std::size_t per = static_cast<std::size_t>(config().HcDim());
@@ -4546,6 +4567,7 @@ bool Executor::GammaGuard() const {
   static std::vector<float> master;
   static std::vector<float> now(total, 0.0F);
   static long fixes = 0;
+  static std::vector<void*> old_vas;  // RO trap V2 relocation ledger
   if (master.empty()) {
     // Seed once, from the freshly loaded weights. The first corrupting pass
     // happens later (observed: pass 8), so the seed is clean.
@@ -4558,6 +4580,15 @@ bool Executor::GammaGuard() const {
             hipMemcpy(master.data() + (w * 2 + k) * per, g,
                       per * sizeof(float), hipMemcpyDeviceToHost) !=
                 hipSuccess) {
+          if (gufo::mem::trip::On()) {
+            static std::atomic<long> seed_rej{0};
+            if (seed_rej.fetch_add(1) < 3) {
+              std::fprintf(stderr,
+                           "[gufo-page] GUARD seed FAILED w=%zu k=%d g=%p\n",
+                           w, k, reinterpret_cast<const void*>(g));
+              std::fflush(stderr);
+            }
+          }
           master.clear();
           return false;
         }
@@ -4619,15 +4650,28 @@ bool Executor::GammaGuard() const {
                       : const_cast<void**>(&layers[w2].hc_ffn.norm.data);
               void* old = *slot;
               if (old == nullptr) {
+                if (failed < 6)
+                  std::fprintf(stderr,
+                               "[gufo-page] RO-TRAP V2 fail stage null-data "
+                               "w=%zu k=%d\n",
+                               w2, k2);
                 ++failed;
                 continue;
               }
               void* va = nullptr;
-              hipMemAllocationHandle_t h{};
-              if (hipMemAddressReserve(&va, total, gran, 0, 0) !=
-                      hipSuccess ||
-                  hipMemCreate(&h, total, &prop, 0) != hipSuccess ||
-                  hipMemMap(va, total, 0, h, 0) != hipSuccess) {
+              hipMemGenericAllocationHandle_t h{};
+              hipError_t r1 = hipMemAddressReserve(&va, total, gran, 0, 0);
+              hipError_t r2 = r1 == hipSuccess ? hipMemCreate(&h, total, &prop, 0)
+                                               : r1;
+              hipError_t r3 = r2 == hipSuccess ? hipMemMap(va, total, 0, h, 0)
+                                               : r2;
+              if (r3 != hipSuccess) {
+                if (failed < 3)
+                  std::fprintf(stderr,
+                               "[gufo-page] RO-TRAP V2 fail stage rsv=%d "
+                               "create=%d map=%d total=%zu gran=%zu\n",
+                               static_cast<int>(r1), static_cast<int>(r2),
+                               static_cast<int>(r3), total, gran);
                 (void)hipGetLastError();
                 ++failed;
                 continue;
@@ -4636,25 +4680,35 @@ bool Executor::GammaGuard() const {
               ad.location.type = hipMemLocationTypeDevice;
               ad.location.id = dev;
               ad.flags = hipMemAccessFlagsProtNone;
+              const char* stg = "guard0";
               bool ok = hipMemSetAccess(va, gran, &ad, 1) == hipSuccess;
               ad.flags = hipMemAccessFlagsProtReadWrite;
+              stg = "rw-body";
               ok = ok && hipMemSetAccess(
                              static_cast<std::uint8_t*>(va) + gran, body,
                              &ad, 1) == hipSuccess;
               ad.flags = hipMemAccessFlagsProtNone;
+              stg = "guard1";
               ok = ok && hipMemSetAccess(static_cast<std::uint8_t*>(va) +
                                              gran + body,
                                          gran, &ad, 1) == hipSuccess;
+              stg = "h2d-from-master";
               ok = ok &&
-                   hipMemcpy(static_cast<std::uint8_t*>(va) + gran, old, raw,
-                             hipMemcpyDeviceToDevice) == hipSuccess;
+                   hipMemcpy(static_cast<std::uint8_t*>(va) + gran,
+                             master.data() + (w2 * 2 + k2) * per, raw,
+                             hipMemcpyHostToDevice) == hipSuccess;
               if (!ok) {
+                if (failed < 6)
+                  std::fprintf(stderr,
+                               "[gufo-page] RO-TRAP V2 fail stage %s\n", stg);
                 (void)hipGetLastError();
                 ++failed;
                 continue;
               }
-              *slot = static_cast<float*>(
-                  static_cast<std::uint8_t*>(va) + gran);
+              *slot = static_cast<std::uint8_t*>(va) + gran;
+              if (old_vas.size() < w2 * 2 + k2 + 1)
+                old_vas.resize(w2 * 2 + k2 + 1, nullptr);
+              old_vas[w2 * 2 + k2] = old;
               if (moved < 2)
                 std::fprintf(stderr,
                              "[gufo-page] RO-TRAP V2 moved layer=%zu kind=%d "
@@ -4677,6 +4731,38 @@ bool Executor::GammaGuard() const {
     return false;
   }
   bool drifted = false;
+  // RO trap V2 keeps the pre-relocation gamma addresses here. If a stale
+  // pointer (a captured graph, a baked plan) still writes the ORIGINAL
+  // mapping, the new scans stay clean while these go dirty — the decisive
+  // discriminator between "writer follows the view" and "writer holds an
+  // old address".
+  if (!old_vas.empty() && gufo::mem::trip::On()) {
+    static int old_dirt = 0;
+    for (std::size_t i = 0; i < old_vas.size() && old_dirt < 4; ++i) {
+      if (old_vas[i] == nullptr)
+        continue;
+      if (hipMemcpy(now.data(), old_vas[i], per * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        (void)hipGetLastError();
+        continue;
+      }
+      if (std::memcmp(now.data(), master.data() + i * per,
+                      per * sizeof(float)) != 0) {
+        std::uint32_t o = 0;
+        const auto* mw =
+            reinterpret_cast<const std::uint32_t*>(master.data() + i * per);
+        const auto* ow = reinterpret_cast<const std::uint32_t*>(now.data());
+        while (o < per && ow[o] == mw[o])
+          ++o;
+        std::fprintf(stderr,
+                     "[gufo-page] OLDVA-DIRTY idx=%zu layer=%zu kind=%zu "
+                     "va=%p first=%u val=%#x\n",
+                     i, i / 2, i % 2, old_vas[i], o, ow[o]);
+        std::fflush(stderr);
+        ++old_dirt;
+      }
+    }
+  }
   for (std::size_t w = 0; w < layers.size(); ++w)
     for (int k = 0; k < 2; ++k) {
       const float* g = k == 0 ? layers[w].hc_attn.norm.f32()
