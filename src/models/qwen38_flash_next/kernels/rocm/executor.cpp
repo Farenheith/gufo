@@ -5498,7 +5498,9 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    bool synchronize) const {
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
-  if (graph && session.warmed_.contains(key)) {
+  static const bool no_graph_replay =
+      std::getenv("GUFO_NO_GRAPH_REPLAY") != nullptr;
+  if (!no_graph_replay && graph && session.warmed_.contains(key)) {
     hipGraphExec_t exec = nullptr;
     bool enqueued = false;
     if (const auto it = session.graphs_.find(key);
