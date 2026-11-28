@@ -4658,6 +4658,19 @@ bool Executor::GammaGuard() const {
                 ++failed;
                 continue;
               }
+              if (w2 < 2 && gufo::mem::trip::On()) {
+                hipPointerAttribute_t pa{};
+                const hipError_t prc = hipPointerGetAttributes(&pa, old);
+                std::fprintf(stderr,
+                             "[gufo-page] GAMMA-MEM w=%zu k=%d g=%p rc=%d "
+                             "type=%d managed=%d device=%d\n",
+                             w2, k2, old, static_cast<int>(prc),
+                             prc == hipSuccess ? static_cast<int>(pa.type)
+                                               : -1,
+                             prc == hipSuccess ? static_cast<int>(pa.isManaged)
+                                               : -1,
+                             prc == hipSuccess ? pa.device : -1);
+              }
               void* va = nullptr;
               hipMemGenericAllocationHandle_t h{};
               hipError_t r1 = hipMemAddressReserve(&va, total, gran, 0, 0);
@@ -4681,26 +4694,68 @@ bool Executor::GammaGuard() const {
               ad.location.id = dev;
               ad.flags = hipMemAccessFlagsProtNone;
               const char* stg = "guard0";
-              bool ok = hipMemSetAccess(va, gran, &ad, 1) == hipSuccess;
+              hipError_t sres = hipMemSetAccess(va, gran, &ad, 1);
+              bool ok = sres == hipSuccess;
               ad.flags = hipMemAccessFlagsProtReadWrite;
               stg = "rw-body";
-              ok = ok && hipMemSetAccess(
-                             static_cast<std::uint8_t*>(va) + gran, body,
-                             &ad, 1) == hipSuccess;
+              if (ok)
+                sres = hipMemSetAccess(
+                    static_cast<std::uint8_t*>(va) + gran, body, &ad, 1);
+              ok = ok && sres == hipSuccess;
               ad.flags = hipMemAccessFlagsProtNone;
               stg = "guard1";
-              ok = ok && hipMemSetAccess(static_cast<std::uint8_t*>(va) +
-                                             gran + body,
-                                         gran, &ad, 1) == hipSuccess;
-              stg = "h2d-from-master";
-              ok = ok &&
-                   hipMemcpy(static_cast<std::uint8_t*>(va) + gran,
-                             master.data() + (w2 * 2 + k2) * per, raw,
-                             hipMemcpyHostToDevice) == hipSuccess;
+              if (ok)
+                sres = hipMemSetAccess(static_cast<std::uint8_t*>(va) +
+                                           gran + body,
+                                       gran, &ad, 1);
+              ok = ok && sres == hipSuccess;
+              // Seed copy: try UVA-routed copy from the original VA first
+              // (hipMemcpyDefault picks the path regardless of whether the
+              // gamma lives in device or host-backed memory). Fall back to a
+              // pinned bounce of the guard's master snapshot only if that
+              // fails. NOTE: pin must hold `raw` BYTES, not `per`.
+              hipError_t crc = hipSuccess;
+              if (ok) {
+                stg = "copy-default";
+                crc = hipMemcpy(static_cast<std::uint8_t*>(va) + gran, old,
+                                raw, hipMemcpyDefault);
+                if (crc != hipSuccess) {
+                  static std::uint8_t* pin = nullptr;
+                  static std::size_t pin_cap = 0;
+                  if (pin_cap < raw) {
+                    if (pin) (void)hipHostFree(pin);
+                    pin = nullptr;
+                    pin_cap = 0;
+                    const hipError_t mrc = hipHostMalloc(
+                        reinterpret_cast<void**>(&pin), raw,
+                        hipHostMallocDefault);
+                    if (mrc == hipSuccess && pin != nullptr)
+                      pin_cap = raw;
+                    else
+                      std::fprintf(stderr,
+                                   "[gufo-page] RO-TRAP V2 hostmalloc "
+                                   "rc=%d want=%zu\n",
+                                   static_cast<int>(mrc), raw);
+                  }
+                  if (pin != nullptr) {
+                    std::memcpy(pin, master.data() + (w2 * 2 + k2) * per,
+                                raw);
+                    stg = "h2d-via-pinned";
+                    crc = hipMemcpy(static_cast<std::uint8_t*>(va) + gran,
+                                    pin, raw, hipMemcpyHostToDevice);
+                  } else {
+                    stg = "no-pinned";
+                  }
+                }
+                ok = crc == hipSuccess;
+              }
               if (!ok) {
                 if (failed < 6)
                   std::fprintf(stderr,
-                               "[gufo-page] RO-TRAP V2 fail stage %s\n", stg);
+                               "[gufo-page] RO-TRAP V2 fail stage %s "
+                               "setacc=%d copy=%d w=%zu k=%d\n",
+                               stg, static_cast<int>(sres),
+                               static_cast<int>(crc), w2, k2);
                 (void)hipGetLastError();
                 ++failed;
                 continue;
