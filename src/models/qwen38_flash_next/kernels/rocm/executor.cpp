@@ -4565,6 +4565,45 @@ bool Executor::GammaGuard() const {
                                    per * sizeof(float),
                                    strdup(name));  // NOLINT: process-lifetime
         }
+      // RO trap (GUFO_GAMMA_RO): flip the gammas' pages to read-only. Any
+      // kernel that writes them faults red-handed, and the fault names the
+      // VA — the deterministic proof of an in-place kernel writer (and the
+      // exact kernel on stacks that print the symbol). Legitimate writes
+      // (load, guard seeding) have already completed here.
+      if (std::getenv("GUFO_GAMMA_RO") != nullptr) {
+        int dev = 0;
+        (void)hipGetDevice(&dev);
+        std::size_t gran = 0;
+        std::size_t flipped = 0, failed = 0;
+        for (std::size_t w = 0; w < layers.size(); ++w)
+          for (int k = 0; k < 2; ++k) {
+            const float* g = k == 0 ? layers[w].hc_attn.norm.f32()
+                                    : layers[w].hc_ffn.norm.f32();
+            if (g == nullptr)
+              continue;
+            const std::size_t raw = per * sizeof(float);
+            const auto base = reinterpret_cast<std::uintptr_t>(g);
+            const std::uintptr_t lo =
+                gran != 0 ? base & ~(static_cast<std::uintptr_t>(gran) - 1)
+                          : base & ~static_cast<std::uintptr_t>(4095);
+            const std::size_t span =
+                (base + raw) - lo + (gran != 0 ? gran : 4096);
+            hipMemAccessDesc desc{};
+            desc.location.type = hipMemLocationTypeDevice;
+            desc.location.id = dev;
+            desc.flags = hipMemAccessFlagsProtRead;
+            if (hipMemSetAccess(reinterpret_cast<void*>(lo), span, &desc, 1) ==
+                hipSuccess)
+              ++flipped;
+            else
+              ++failed;
+          }
+        std::fprintf(stderr,
+                     "[gufo-page] RO-TRAP armed: %zu gammas read-only, %zu "
+                     "failed (gran=%zu)\n",
+                     flipped, failed, gran);
+        std::fflush(stderr);
+      }
     }
     std::fprintf(stderr,
                  "[gufo-nan] GAMMA-GUARD armed: %zu gammas, %zu KiB\n",
@@ -4691,6 +4730,59 @@ bool Executor::GammaGuard() const {
             }
           }
           std::fflush(stderr);
+          // Alias-liveness probe (one-shot class): stamp a canary into the
+          // poisoned gamma VA and hunt it inside the draft bodies. A hit
+          // means the two addresses still share one physical body right
+          // now (allocator double-home); a miss means the gamma content
+          // was written in place by a kernel (index bug).
+          static int alias_probes = 0;
+          if (dtab != nullptr && alias_probes < 2) {
+            ++alias_probes;
+            static std::int32_t canary[16];
+            for (int c = 0; c < 16; ++c)
+              canary[c] = static_cast<std::int32_t>(0xC0FFEE00u + c);
+            const std::size_t widx = idx + 16 <= per ? idx : per - 16;
+            const bool wrote =
+                hipMemcpy(const_cast<float*>(g) + widx, canary,
+                          sizeof(canary), hipMemcpyHostToDevice) == hipSuccess;
+            const char* pat = reinterpret_cast<const char*>(canary);
+            int tab_hit = -1, rows_hit = -1;
+            if (wrote) {
+              static std::int32_t tbuf[speculative::kDraftVocabExtraRows];
+              if (hipMemcpy(tbuf, dtab, sizeof(tbuf),
+                            hipMemcpyDeviceToHost) == hipSuccess) {
+                const char* raw = reinterpret_cast<const char*>(tbuf);
+                for (std::size_t b = 0; b + 8 <= sizeof(tbuf); ++b) {
+                  if (std::memcmp(raw + b, pat, 8) == 0) {
+                    tab_hit = static_cast<int>(b);
+                    break;
+                  }
+                }
+              }
+              if (drows != nullptr) {
+                const std::size_t rn =
+                    static_cast<std::size_t>(
+                        speculative::kDraftVocabExtraRows) *
+                        model_->output_row_bytes() +
+                    4096;
+                std::vector<char> rwin(rn);
+                if (hipMemcpy(rwin.data(), drows, rn,
+                              hipMemcpyDeviceToHost) == hipSuccess) {
+                  for (std::size_t b = 0; b + 8 <= rn; ++b) {
+                    if (std::memcmp(rwin.data() + b, pat, 8) == 0) {
+                      rows_hit = static_cast<int>(b);
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            std::fprintf(stderr,
+                         "[gufo-page] CANARY-PROBE layer=%zu kind=%d "
+                         "wrote=%d at_word=%zu tab_hit=%d rows_hit=%d\n",
+                         w, k, wrote ? 1 : 0, widx, tab_hit, rows_hit);
+            std::fflush(stderr);
+          }
         }
       }
       ++fixes;

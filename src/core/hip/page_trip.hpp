@@ -100,6 +100,29 @@ inline void CheckLocked(std::uintptr_t begin, std::uintptr_t end,
                    static_cast<unsigned long long>(begin));
     }
   }
+  // The guard's own handle is a sentinel (bookkeeping-only Protect), so
+  // borrow cannot match on g.handle. The ledger itself knows the weight's
+  // handle from its mapping: if THIS handle already sits under a guarded
+  // VA, one physical page now serves a weight and a new owner.
+  for (const auto& [vb, iv] : Vas()) {
+    if (iv.handle == kSentinel || iv.handle != handle)
+      continue;
+    if (vb == begin)
+      continue;
+    for (const auto& g : Guards()) {
+      if (vb < g.end && iv.end > g.begin) {
+        std::fprintf(stderr,
+                     "[gufo-page] TRIP SHARED-HANDLE name=%s handle=%llx "
+                     "weight-home=%llx..%llx now also mapped by site=%s at "
+                     "%llx..%llx\n",
+                     g.name, static_cast<unsigned long long>(handle),
+                     static_cast<unsigned long long>(vb),
+                     static_cast<unsigned long long>(iv.end), site,
+                     static_cast<unsigned long long>(begin),
+                     static_cast<unsigned long long>(end));
+      }
+    }
+  }
   std::fflush(stderr);
 }
 
@@ -130,6 +153,30 @@ inline void Map(hipMemGenericAllocationHandle_t handle, void* address,
     return;
   const std::lock_guard lock(Mutex());
   const auto begin = reinterpret_cast<std::uintptr_t>(address);
+  // Overwrite witness: a new mapping that swallows a still-recorded VA
+  // interval overlapping a guarded weight range remapped pages under the
+  // weights without the ledger ever seeing an unmap (CheckLocked's handle
+  // scan cannot see it: the swallowed record is being erased right now,
+  // and gamma's own map predates the ledger or shares no handle).
+  for (const auto& [vb, iv] : Vas()) {
+    if (iv.handle == kSentinel || vb >= begin + bytes || iv.end <= begin)
+      continue;
+    for (const auto& g : Guards()) {
+      if (vb < g.end && iv.end > g.begin) {
+        std::fprintf(stderr,
+                     "[gufo-page] TRIP MAP-OVERWRITE name=%s swallowed "
+                     "record=%llx..%llx(handle=%llx,site=%s) by new site=%s "
+                     "map=%llx..%llx(handle=%llx)\n",
+                     g.name, static_cast<unsigned long long>(vb),
+                     static_cast<unsigned long long>(iv.end),
+                     static_cast<unsigned long long>(iv.handle), iv.site, site,
+                     static_cast<unsigned long long>(begin),
+                     static_cast<unsigned long long>(begin + bytes),
+                     static_cast<unsigned long long>(
+                         reinterpret_cast<std::uintptr_t>(handle)));
+      }
+    }
+  }
   CheckLocked(begin, begin + bytes,
               reinterpret_cast<std::uintptr_t>(handle), site);
   // A mapping replaces whatever interval covered this VA before: an overlap
