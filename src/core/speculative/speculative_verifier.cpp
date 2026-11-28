@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -479,6 +480,17 @@ SpeculativeVerifier::ProcessVerificationChunk(
         "target executor returned incomplete verification hidden states");
   }
   const auto select_row = [&](std::size_t row) {
+    if (std::getenv("GUFO_EPTRACE") != nullptr) {
+      static long er = 0;
+      if (er++ < 200) {
+        const auto* base = verification.logits.data();
+        const auto* r = base + row * verification.vocab_size;
+        std::fprintf(stderr, "[gufo-nan] SEL row=%zu rows=%zu span=%zu base=%p rowp=%p v0=%g\n",
+                     row, verification.predictions.size(), verification.logits.size(),
+                     (const void*)base, (const void*)r, (double)*r);
+        std::fflush(stderr);
+      }
+    }
     // The target already computed these unmodified argmaxes. A legal greedy
     // candidate is also the exact masked argmax; only forbidden candidates,
     // penalties or random sampling need the full distribution.

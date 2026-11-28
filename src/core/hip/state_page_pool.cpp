@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdint>
 #include <map>
 #include <utility>
 
 #include "src/core/hip/state_lendable_range.hpp"
 #include "src/core/hip/state_region.hpp"
+#include "src/core/hip/page_trip.hpp"
 #include "src/core/hip/state_shared_page.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "src/core/platform/pages.hpp"
@@ -375,6 +377,7 @@ std::byte* PagePool::AliasForCopy(hipMemGenericAllocationHandle_t handle) {
     (void)hipGetLastError();
     return nullptr;
   }
+  trip::Track(handle, address, "alias");
   ++scratch_used_;
   if (hipMemSetAccess(address, kPageBytes, &access_, 1) != hipSuccess) {
     (void)hipGetLastError();

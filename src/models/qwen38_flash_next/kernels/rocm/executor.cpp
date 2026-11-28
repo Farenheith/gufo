@@ -24,6 +24,7 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <string>
 #include <vector>
 
 #include "qfn_mmq.h"
@@ -80,6 +81,173 @@ namespace {
                  "first=%zu last=%zu\n",
                  site, layer, ntok, n, poison_count, poison_first,
                  poison_last);
+  std::fflush(stderr);
+}
+
+[[maybe_unused]] float HalfToFloat(std::uint16_t h) {
+  const float sign = (h >> 15) & 1 ? -1.0f : 1.0f;
+  const int exp = (h >> 10) & 0x1F;
+  const int man = h & 0x3FF;
+  if (exp == 0) return sign * (float)man * 5.96046448e-8f;
+  if (exp == 31) return man == 0 ? sign * INFINITY : NAN;
+  return sign * (float)ldexp((double)(man + 1024), exp - 25);
+}
+[[maybe_unused]] std::uint16_t HalfBits(const __half& h) {
+  std::uint16_t us = 0;
+  __builtin_memcpy(&us, &h, 2);
+  return us;
+}
+
+// Half-precision twin of HostNanScan: any non-finite F16 value (or a value
+// near the F16 range, signalling an accumulation overflow about to spill) is
+// a birth candidate on the F16 mixer input route. (diagnostic, env gated)
+[[maybe_unused]] void HalfNanScan(const __half* d, std::size_t n,
+                                  const char* site, std::uint32_t layer,
+                                  std::uint32_t ntok, hipStream_t stream) {
+  static const bool on = HostNanTrace();
+  if (!on || d == nullptr || n == 0 || ntok > 64) return;
+  hipStreamCaptureStatus sc = hipStreamCaptureStatusNone;
+  hipStreamIsCapturing(stream, &sc);
+  if (sc == hipStreamCaptureStatusActive) return;
+  static std::vector<__half> hbuf;
+  hbuf.resize(n);
+  if (hipMemcpyAsync(hbuf.data(), const_cast<__half*>(d), n * sizeof(__half),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess)
+    return;
+  if (hipStreamSynchronize(stream) != hipSuccess) return;
+  std::size_t nan_inf = 0, huge = 0, first = 0, last = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const float v = HalfToFloat(HalfBits(hbuf[i]));
+    const bool ni = std::isnan(v) || std::isinf(v);
+    if (ni || v > 3e4f || v < -3e4f) {
+      if (nan_inf + huge == 0) first = i;
+      last = i;
+      nan_inf += ni;
+      huge += !ni;
+    }
+  }
+  if (nan_inf + huge != 0)
+    std::fprintf(stderr,
+                 "[gufo-nan] extent site=%s layer=%u ntok=%u n=%zu "
+                 "naninf=%zu huge=%zu first=%zu last=%zu\n",
+                 site, layer, ntok, n, nan_inf, huge, first, last);
+  std::fflush(stderr);
+}
+
+// Post-epilogue autopsy: when `mixed` shows poison, print the exact input
+// bit patterns at the poisoned elements — the F32 and F16 norm copies, the
+// gate row, and the full inject weight matrix — so the culprit operand is
+// named by its bits instead of inferred. (diagnostic, env gated)
+[[maybe_unused]] void EpilogueAutopsy(std::uint32_t mix_id, const float* xn,
+                                      const __half* xn_half, const float* gate,
+                                      const float* inject_w, const float* mixed,
+                                      std::uint32_t ntok, std::uint32_t hidden,
+                                      std::uint32_t streams,
+                                      hipStream_t stream) {
+  static const bool on = HostNanTrace();
+  if (!on || mixed == nullptr || ntok == 0 || ntok > 8) return;
+  hipStreamCaptureStatus sc = hipStreamCaptureStatusNone;
+  hipStreamIsCapturing(stream, &sc);
+  if (sc == hipStreamCaptureStatusActive) return;
+  const std::size_t hc = static_cast<std::size_t>(streams) * hidden;
+  const std::size_t mn = static_cast<std::size_t>(ntok) * hidden;
+  static std::vector<float> xb, gb, mb, wb;
+  std::vector<__half> xh;
+  mb.resize(mn);
+  if (hipMemcpyAsync(mb.data(), const_cast<float*>(mixed), mn * sizeof(float),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess)
+    return;
+  if (hipStreamSynchronize(stream) != hipSuccess) return;
+  std::size_t bad = 0, first = 0;
+  for (std::size_t i = 0; i < mn; ++i)
+    if (!std::isfinite(mb[i])) {
+      if (bad == 0) first = i;
+      ++bad;
+    }
+  if (bad == 0) return;
+  const std::size_t rows = static_cast<std::size_t>(ntok) * hc;
+  xb.resize(rows);
+  gb.resize(rows);
+  hipMemcpyAsync(xb.data(), const_cast<float*>(xn), rows * sizeof(float),
+                 hipMemcpyDeviceToHost, stream);
+  hipMemcpyAsync(gb.data(), const_cast<float*>(gate), rows * sizeof(float),
+                 hipMemcpyDeviceToHost, stream);
+  if (xn_half != nullptr) {
+    xh.resize(rows);
+    hipMemcpyAsync(xh.data(), const_cast<__half*>(xn_half),
+                   rows * sizeof(__half), hipMemcpyDeviceToHost, stream);
+  }
+  std::size_t w_bad = 0, w_first = 0;
+  if (inject_w != nullptr) {
+    wb.resize(hc * streams);
+    hipMemcpyAsync(wb.data(), const_cast<float*>(inject_w),
+                   hc * streams * sizeof(float), hipMemcpyDeviceToHost, stream);
+  }
+  hipStreamSynchronize(stream);
+  const auto bits = [](float v) {
+    std::uint32_t b = 0;
+    __builtin_memcpy(&b, &v, 4);
+    return b;
+  };
+  std::fprintf(stderr,
+               "[gufo-nan] autopsy mix=%u ntok=%u hidden=%u bad=%zu first=%zu "
+               "inject_w=%p\n",
+               mix_id, ntok, hidden, bad, first, (const void*)inject_w);
+  if (inject_w != nullptr) {
+    for (std::size_t i = 0; i < wb.size(); ++i)
+      if (!std::isfinite(wb[i])) {
+        if (w_bad == 0) w_first = i;
+        ++w_bad;
+      }
+    std::fprintf(stderr, "[gufo-nan] autopsy mix=%u w_bad=%zu w_first=%zu\n",
+                 mix_id, w_bad, w_first);
+  }
+  std::size_t shown = 0;
+  for (std::size_t e = 0; e < mn && shown < 6; ++e) {
+    if (std::isfinite(mb[e])) continue;
+    ++shown;
+    const std::size_t t = e / hidden, col = e % hidden;
+    std::fprintf(stderr,
+                 "[gufo-nan] autopsy mix=%u e=%zu tok=%zu col=%u "
+                 "x32=[%08x %08x %08x %08x] xh=[%04x %04x %04x %04x] "
+                 "gate=[%08x %08x %08x %08x] w[%zu]=[",
+                 mix_id, e, t, col,
+                 t * hc < xb.size() ? bits(xb[t * hc + col]) : 0u,
+                 hc < xb.size() ? bits(xb[hc + col]) : 0u,
+                 2 * hc < xb.size() ? bits(xb[2 * hc + col]) : 0u,
+                 3 * hc < xb.size() ? bits(xb[3 * hc + col]) : 0u,
+                 xh.empty() || t * hc >= xh.size()
+                     ? 0u
+                     : static_cast<std::uint16_t>(
+                           HalfBits(xh[t * hc + col])),
+                 xh.empty() || hc >= xh.size()
+                     ? 0u
+                     : static_cast<std::uint16_t>(
+                           HalfBits(xh[hc + col])),
+                 xh.empty() || 2 * hc >= xh.size()
+                     ? 0u
+                     : static_cast<std::uint16_t>(
+                           HalfBits(xh[2 * hc + col])),
+                 xh.empty() || 3 * hc >= xh.size()
+                     ? 0u
+                     : static_cast<std::uint16_t>(
+                           HalfBits(xh[3 * hc + col])),
+                 t * hc < gb.size() ? bits(gb[t * hc + col]) : 0u,
+                 hc < gb.size() ? bits(gb[hc + col]) : 0u,
+                 2 * hc < gb.size() ? bits(gb[2 * hc + col]) : 0u,
+                 3 * hc < gb.size() ? bits(gb[3 * hc + col]) : 0u,
+                 streams);
+    for (std::uint32_t o = 0; o < streams; ++o) {
+      for (std::uint32_t s = 0; s < streams; ++s) {
+        const std::size_t idx = static_cast<std::size_t>(o) * hc +
+                                static_cast<std::size_t>(s) * hidden + col;
+        if (!wb.empty() && idx < wb.size())
+          std::fprintf(stderr, "%s%08x", s ? "," : " ", bits(wb[idx]));
+      }
+      std::fprintf(stderr, " |");
+    }
+    std::fprintf(stderr, " out=%08x\n", bits(mb[e]));
+  }
   std::fflush(stderr);
 }
 
@@ -1312,6 +1480,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+  if (std::getenv("GUFO_NO_WIDE_MIXER") != nullptr)
+    e->wide_mixer_ = false;  // diagnostic A/B; inert without the env
   if (model.has_mtp()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.
@@ -2720,6 +2890,19 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
+  if (HostNanTrace()) {
+    static std::atomic<std::uint32_t> comb_seq{0};
+    const std::uint32_t cid = comb_seq.fetch_add(1);
+    if (n_tokens <= 8) {
+      HostNanScan(s_.block_out,
+                  static_cast<std::size_t>(n_tokens) * c.hidden_size,
+                  "comb_block_out", cid, n_tokens, stream_);
+      HostNanScan(s_.inject,
+                  static_cast<std::size_t>(n_tokens) * c.hc_count *
+                      inject_parts_,
+                  "comb_inject", cid, n_tokens, stream_);
+    }
+  }
   inject_fused_ = nullptr;
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
@@ -2734,6 +2917,9 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   const bool deferred = res_deferred_;
   res_deferred_ = false;
   if (moe_pending_) {
+    if (std::getenv("GUFO_EPTRACE") != nullptr) {
+      static long epc=0; if(epc++<400) std::fprintf(stderr,"[gufo-nan] PEND consume-combine ntok=%u\n", n_tokens), std::fflush(stderr);
+    }
     // The MoE epilogue was deferred to this combine (see Moe), and with it
     // the previous combine's residual update when that was deferred too.
     moe_pending_ = false;
@@ -2807,24 +2993,39 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // (0xFEFEFEFE is a NaN bit pattern distinct from the observed 0xFFFFFFFF).
   // hipMemsetAsync is capture-legal, so it rides inside captured graphs too.
   static const bool canary_on = std::getenv("GSQ_CANARY") != nullptr;
-  if (canary_on && n_tokens <= 8) {
-    if (hipMemsetAsync(mixed, 0xFE,
-                       static_cast<std::size_t>(n_tokens) * c.hidden_size *
-                           sizeof(float),
-                       stream_) != hipSuccess)
-      return false;
-  }
   mixed_q8_ready_ = {};  // `mixed` is rewritten below
   // Witness sequence: the mixer call index labels in/out scans; a poisoned
   // input here predates this mixer, a clean input with a poisoned mixed does
   // not. (diagnostic, env gated)
   static std::atomic<std::uint32_t> mix_seq{0};
   const std::uint32_t mix_id = mix_seq.fetch_add(1);
+
+  static std::atomic<std::uint64_t> canary_launches{0};
+  if (canary_on && n_tokens <= 8) {
+    if (++canary_launches <= 32)
+      std::fprintf(stderr,
+                   "[gufo-nan] site=canary_paint mix=%u ntok=%u n=%u\n",
+                   mix_id, n_tokens, n_tokens * c.hidden_size);
+    if (hipMemsetAsync(mixed, 0xFE,
+                       static_cast<std::size_t>(n_tokens) * c.hidden_size *
+                           sizeof(float),
+                       stream_) != hipSuccess)
+      return false;
+  }
   if (HostNanTrace()) {
     HostNanScan(res, static_cast<std::size_t>(n_tokens) * c.HcDim(),
                 "mix_in_res", mix_id, n_tokens, stream_);
     HostNanScan(s_.xn, static_cast<std::size_t>(n_tokens) * c.HcDim(),
                 "mix_in_xn", mix_id, n_tokens, stream_);
+    // F16-route witnesses: on the half route s_.xn (F32) is stale, the live
+    // inputs are xn_half plus the gate path lo/hc_gate left by the down/up
+    // projections of the previous combine stage.
+    HalfNanScan(s_.xn_half, static_cast<std::size_t>(n_tokens) * c.HcDim(),
+                "mix_in_half", mix_id, n_tokens, stream_);
+    HostNanScan(s_.lo, static_cast<std::size_t>(n_tokens) * c.hc_low_rank,
+                "mix_in_lo", mix_id, n_tokens, stream_);
+    HostNanScan(s_.hc_gate, static_cast<std::size_t>(n_tokens) * c.HcDim(),
+                "mix_in_gate", mix_id, n_tokens, stream_);
     if (n_tokens <= 8 && (inject != nullptr || mix_id > 700)) {
       const auto off = [](const void* base, const void* p) {
         return static_cast<long long>(static_cast<const char*>(p) -
@@ -2882,6 +3083,51 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   if (pending_combine_.mixer != nullptr) {
     const PendingCombine p = pending_combine_;
     pending_combine_ = {};
+    // Witness the deferred combine's exact operands at execution time:
+    // mix_in_* scans at the mixer head see the previous mixer's leftovers,
+    // so a poison that this combine writes looks like a birth otherwise.
+    // comb_in_* names the supplier; comb_out_xn names the produced row.
+    // (diagnostic, env gated)
+    if (HostNanTrace() && p.gamma != nullptr) {
+      // gamma is pass-independent: corrupt it during a 14k-token prefill
+      // chunk and the first scan that could see it (n<=8 decodes) reports a
+      // late "birth". Scan it on every pending, cheap 40KB D2H per mixer.
+      HostNanScan(p.gamma, static_cast<std::size_t>(c.HcDim()),
+                  "comb_in_gamma", mix_id, p.n, stream_);
+    }
+    if (HostNanTrace() && p.n <= 8) {
+      // Address map (once): separates a rogue write into the weight arena
+      // from a stale pointer aimed at activation memory.
+      static long pts_left = 6;
+      if (pts_left-- > 0) {
+        // Discriminate a rogue write into the weight arena from a stale
+        // pointer aimed at activation memory: dump the address map once.
+        std::fprintf(stderr,
+                     "[gufo-nan] GAMMA-PTS mix=%d gamma=%p xn=%p res=%p "
+                     "block=%p inject=%p arena=%p\n",
+                     mix_id, (const void*)p.gamma, (const void*)p.xn,
+                     (const void*)p.res, (const void*)p.block_out,
+                     (const void*)p.inject, (const void*)s_.xn);
+        std::fflush(stderr);
+      }
+      HostNanScan(p.res, static_cast<std::size_t>(p.n) * c.HcDim(),
+                  "comb_in_res", mix_id, p.n, stream_);
+      HostNanScan(p.block_out, static_cast<std::size_t>(p.n) * c.hidden_size,
+                  "comb_in_block", mix_id, p.n, stream_);
+      if (p.inject != nullptr)
+        HostNanScan(p.inject,
+                    static_cast<std::size_t>(p.n) * c.hc_count * p.inject_parts,
+                    "comb_in_inject", mix_id, p.n, stream_);
+      if (p.gamma != nullptr)
+        HostNanScan(p.gamma, static_cast<std::size_t>(c.HcDim()),
+                    "comb_in_gamma", mix_id, p.n, stream_);
+      if (p.xn != nullptr) {
+        // Runs at combine completion: enqueued behind the combine on this
+        // stream, so it attests the combine output, not its input.
+        HostNanScan(p.xn, static_cast<std::size_t>(p.n) * c.HcDim(),
+                    "comb_out_xn", mix_id, p.n, stream_);
+      }
+    }
     const bool fused_inject = inject != nullptr && !m.inject.empty() &&
                               m.inject.type == GgmlType::kF32;
     // EXPERIMENT GSQ_NO_PENDING_FUSE: kill the whole pending path.
@@ -3009,9 +3255,11 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // Witness the gate path: `lo` after the down projection + SiLU, and
   // hc_gate after the up projection. With a clean xn, poison first in `lo`
   // points at the down GEMM (or stale cached rows), in hc_gate at the up.
+  // Scanned on both the F32 and the F16 route: on the half route these are
+  // the live gate inputs (the F32 xn witness below only speaks when fresh).
   // (diagnostic, env gated)
-  if (HostNanTrace() && !xn_half_) {
-    if (!normed)
+  if (HostNanTrace()) {
+    if (!normed && !xn_half_)
       HostNanScan(s_.xn, static_cast<std::size_t>(n_tokens) * c.HcDim(),
                   "mix_mid_xn", mix_id, n_tokens, stream_);
     HostNanScan(s_.lo, static_cast<std::size_t>(n_tokens) * c.hc_low_rank,
@@ -3130,6 +3378,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                   static_cast<std::size_t>(n_tokens) * c.hc_count *
                       inject_parts_,
                   "mix_out_inject", mix_id, n_tokens, stream_);
+    EpilogueAutopsy(mix_id, xn, xn_half_ ? s_.xn_half : nullptr, s_.hc_gate,
+                    fused_inject ? m.inject.f32() : nullptr, mixed, n_tokens,
+                    c.hidden_size, c.hc_count, stream_);
   }
   return true;
 }
@@ -4024,10 +4275,31 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
                                bool half_down) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
+  static const bool ep_trace = std::getenv("GUFO_EPTRACE") != nullptr;
+  if (ep_trace && n_tokens <= 8) {
+    static long epn = 0;
+    if (epn++ < 400) {
+      std::fprintf(stderr,
+                   "[gufo-nan] ep_rows ntok=%u half=%d down_e=%p weights=%p "
+                   "shexp=%p router=%p block_out=%p out=%p\n",
+                   n_tokens, half_down ? 1 : 0,
+                   reinterpret_cast<const void*>(s_.down_e),
+                   reinterpret_cast<const void*>(s_.weights),
+                   reinterpret_cast<const void*>(s_.shexp_out),
+                   reinterpret_cast<const void*>(s_.router),
+                   reinterpret_cast<const void*>(s_.block_out),
+                   static_cast<const void*>(out));
+      std::fflush(stderr);
+    }
+  }
   if (half_down) {
     // The combine that follows folds this epilogue into its own pass when
     // it takes the F16 route (Combine); otherwise it runs here.
-    moe_pending_ = out == s_.block_out;
+    static const bool no_fuse = std::getenv("GUFO_NO_MOE_FUSE") != nullptr;
+    moe_pending_ = !no_fuse && out == s_.block_out;
+    if (ep_trace) {
+      static long eps=0; if(eps++<400) std::fprintf(stderr,"[gufo-nan] PEND set=%d ntok=%u\n", moe_pending_?1:0, n_tokens), std::fflush(stderr);
+    }
     if (!moe_pending_) {
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
@@ -4135,6 +4407,336 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
   return true;
 }
 
+// GammaWatch context: what the most recent Executor::Run did (0 eager,
+// 1 graph replay, 2 graph capture). Plain int: single scheduler thread, and
+// a torn read would only blur one diagnostic line.
+int gamma_watch_run_kind{0};
+
+namespace {
+bool GammaWatchOn() {
+  static const bool on = std::getenv("GUFO_GAMMA_WATCH") != nullptr;
+  return on;
+}
+// Session for source-buffer probes at birth (diagnostic only).
+Session*& GammaSourceSession() {
+  static Session* s = nullptr;
+  return s;
+}
+std::vector<float>& GammaShadow() {
+  static std::vector<float> shadow;
+  return shadow;
+}
+std::atomic<long>& GammaPass() {
+  static std::atomic<long> pass{0};
+  return pass;
+}
+bool& GammaSeeded() {
+  static bool seeded = false;
+  return seeded;
+}
+std::atomic<long>& GammaSubCount() {
+  static std::atomic<long> v{0};
+  return v;
+}
+}  // namespace
+
+bool Executor::GammaGuard() const {
+  // Only a flavors module creates the conditions that corrupt the gammas
+  // (checkpoint-captured component-cache windows over the HC state), so the
+  // guard is armed exactly when such a module owns the HC window. The base
+  // GGUF path pays nothing.
+  static const bool disabled =
+      std::getenv("GUFO_GAMMA_GUARD") != nullptr &&
+      std::string(std::getenv("GUFO_GAMMA_GUARD")) == "0";
+  if (disabled)
+    return false;
+  static const HcWindowOpsV1* const ops =
+      GetHcWindowOps("qwen38_flash_next");  // this executor's model id
+  if (ops == nullptr)
+    return false;
+  // Never touch the stream while a graph is capturing: the guard's copies
+  // would poison the capture itself. Births happen on eager passes anyway.
+  {
+    hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+    (void)hipStreamGetCaptureInfo(stream_, &cs, nullptr);
+    if (cs != hipStreamCaptureStatusNone)
+      return false;
+  }
+  const auto& layers = model_->layers();
+  const std::size_t per = static_cast<std::size_t>(config().HcDim());
+  const std::size_t total = layers.size() * 2 * per;
+  static std::vector<float> master;
+  static std::vector<float> now(total, 0.0F);
+  static long fixes = 0;
+  if (master.empty()) {
+    // Seed once, from the freshly loaded weights. The first corrupting pass
+    // happens later (observed: pass 8), so the seed is clean.
+    master = now;
+    for (std::size_t w = 0; w < layers.size(); ++w)
+      for (int k = 0; k < 2; ++k) {
+        const float* g = k == 0 ? layers[w].hc_attn.norm.f32()
+                                : layers[w].hc_ffn.norm.f32();
+        if (g == nullptr ||
+            hipMemcpy(master.data() + (w * 2 + k) * per, g,
+                      per * sizeof(float), hipMemcpyDeviceToHost) !=
+                hipSuccess) {
+          master.clear();
+          return false;
+        }
+      }
+    std::fprintf(stderr,
+                 "[gufo-nan] GAMMA-GUARD armed: %zu gammas, %zu KiB\n",
+                 layers.size() * 2, total * sizeof(float) / 1024);
+    std::fflush(stderr);
+    return false;
+  }
+  bool drifted = false;
+  for (std::size_t w = 0; w < layers.size(); ++w)
+    for (int k = 0; k < 2; ++k) {
+      const float* g = k == 0 ? layers[w].hc_attn.norm.f32()
+                              : layers[w].hc_ffn.norm.f32();
+      float* m = master.data() + (w * 2 + k) * per;
+      if (g == nullptr)
+        continue;
+      if (hipMemcpy(now.data(), g, per * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess)
+        return drifted;
+      if (std::memcmp(now.data(), m, per * sizeof(float)) == 0)
+        continue;
+      std::uint32_t idx = 0;
+      while (idx < per && now[idx] == m[idx])
+        ++idx;
+      if (fixes < 24) {
+        std::fprintf(stderr,
+                     "[gufo-nan] GAMMA-GUARD restored layer=%zu kind=%d "
+                     "first=%u\n", w, k, idx);
+        std::fflush(stderr);
+      }
+      ++fixes;
+      drifted = true;
+      if (hipMemcpyAsync(const_cast<float*>(g), m, per * sizeof(float),
+                         hipMemcpyHostToDevice, stream_) != hipSuccess)
+        return drifted;
+    }
+  return drifted;
+}
+
+void Executor::GammaSub(const char* where, std::uint32_t il_after,
+                        std::uint32_t n, int mode_i, std::size_t ck) const {
+  if (!GammaWatchOn())
+    return;
+  if (!GammaSeeded()) {
+    // Seed the shadow once, from device, covering every layer's two gammas.
+    const auto& ls = model_->layers();
+    const std::size_t per0 = static_cast<std::size_t>(config().HcDim());
+    auto& sh = GammaShadow();
+    sh.assign(ls.size() * 2 * per0, 0.0F);
+    bool ok = true;
+    for (std::size_t w = 0; w < ls.size() && ok; ++w)
+      for (int k = 0; k < 2; ++k) {
+        const float* g = k == 0 ? ls[w].hc_attn.norm.f32()
+                                : ls[w].hc_ffn.norm.f32();
+        if (g == nullptr ||
+            hipMemcpy(sh.data() + (w * 2 + k) * per0, g, per0 * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) {
+          ok = false;
+          break;
+        }
+      }
+    if (ok) {
+      GammaSeeded() = true;
+      std::fprintf(stderr, "[gufo-nan] GAMMA-WATCH2 shadow seeded layers=%zu\n",
+                   ls.size());
+      std::fflush(stderr);
+    } else {
+      GammaShadow().clear();
+      return;  // retry seeding on the next call
+    }
+  }
+  hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+  (void)hipStreamGetCaptureInfo(stream_, &cs, nullptr);
+  if (cs != hipStreamCaptureStatusNone)
+    return;
+  (void)hipStreamSynchronize(stream_);
+  const auto& layers = model_->layers();
+  const std::size_t per = static_cast<std::size_t>(config().HcDim());
+  static std::vector<float> slice;
+  static std::vector<unsigned char> slice_bytes;
+  if (slice.size() < per) {
+    slice.resize(per);
+    slice_bytes.resize(per * sizeof(float));
+  }
+  // Narrow passes (decode): every layer. Wide passes: skip entirely — the
+  // host scans of 1586 gammas would stall capture and the birth is on
+  // decode passes (ntok=1). A stream sync precedes every snapshot.
+  const bool all_layers = n <= 8;
+  if (!all_layers)
+    return;
+  std::vector<std::size_t> kWatched = [] {
+    const char* w = std::getenv("GUFO_GAMMA_WATCH_LAYERS");
+    std::vector<std::size_t> v{5, 6, 7, 8, 12, 13};
+    if (w != nullptr) {
+      v.clear();
+      std::string s(w);
+      std::size_t p = 0;
+      while ((p = s.find(',')) != std::string::npos || !s.empty()) {
+        std::size_t e = s.find(',');
+        v.push_back(std::stoul(e == std::string::npos ? s : s.substr(0, e)));
+        if (e == std::string::npos)
+          break;
+        s = s.substr(e + 1);
+      }
+    }
+    return v;
+  }();
+  if (all_layers) {
+    kWatched.clear();
+    for (std::size_t i = 0; i < layers.size(); ++i)
+      kWatched.push_back(i);
+  }
+  if (GammaSubCount().fetch_add(1) == 0) {
+    const float* p5 = layers[5].hc_attn.norm.f32();
+    const float* p6 = layers[6].hc_attn.norm.f32();
+    std::fprintf(stderr,
+                 "[gufo-nan] GAMMA-WATCH2 geom2 p5-res=%ld p5-mixed=%ld "
+                 "p5-xnw=%ld p5-xnh=%ld res_xnw=%ld xnh=%p\n",
+                 (long)((const char*)p5 - (const char*)s_.res),
+                 (long)((const char*)p5 - (const char*)s_.mixed),
+                 (long)((const char*)p5 - (const char*)s_.xn),
+                 (long)((const char*)p5 - (const char*)s_.xn_half),
+                 (long)((const char*)s_.res - (const char*)s_.xn),
+                 (const void*)s_.xn_half);
+    std::fflush(stderr);
+  }
+  for (std::size_t w : kWatched) {
+    for (int k = 0; k < 2; ++k) {
+      const float* g = k == 0 ? layers[w].hc_attn.norm.f32()
+                              : layers[w].hc_ffn.norm.f32();
+      if (g == nullptr)
+        continue;
+      if (hipMemcpy(slice_bytes.data(), g, per * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess)
+        return;
+      std::memcpy(slice.data(), slice_bytes.data(), per * sizeof(float));
+      const float* q = GammaShadow().data() + (w * 2 + k) * per;
+      if (std::memcmp(q, slice.data(), per * sizeof(float)) == 0)
+        continue;
+      if (GammaSubCount().fetch_add(1) < 12) {
+        if (Session* ss = GammaSourceSession();
+            ss != nullptr && ss->mtp_.draft_ids != nullptr) {
+          static std::int32_t dbuf[16 * 1536];
+          const std::size_t nrow = 16;
+          const std::size_t copy_words = nrow * 1536;
+          const auto rc = hipMemcpy(dbuf, ss->mtp_.draft_ids,
+                                    copy_words * sizeof(std::int32_t),
+                                    hipMemcpyDeviceToHost);
+          if (rc != hipSuccess) {
+            std::fprintf(stderr,
+                         "[gufo-nan] GAMMA-WATCH2 src draft_ids=%p "
+                         "READ-FAIL rc=%d\n",
+                         (const void*)ss->mtp_.draft_ids, (int)rc);
+            std::fflush(stderr);
+          } else {
+            std::size_t ff_words = 0, run = 0, best_run = 0, best_start = 0;
+            for (std::size_t e = 0; e < nrow * 1536; ++e) {
+              if (dbuf[e] == -1) {
+                ++ff_words;
+                if (++run > best_run) {
+                  best_run = run;
+                  best_start = e - run + 1;
+                }
+              } else {
+                run = 0;
+              }
+            }
+            std::fprintf(stderr,
+                         "[gufo-nan] GAMMA-WATCH2 src draft_ids=%p rows=%zu "
+                         "ff=%zu best_run=%zu@%zu head=[%d,%d,%d,%d]\n",
+                         (const void*)ss->mtp_.draft_ids, nrow, ff_words,
+                         best_run, best_start, dbuf[0], dbuf[1], dbuf[2],
+                         dbuf[3]);
+            std::fflush(stderr);
+          }
+        }
+        if (Session* ss = GammaSourceSession(); ss != nullptr) {
+          std::fprintf(stderr,
+                       "[gufo-nan] GAMMA-WATCH2 ptrdiff g5=%p g6=%p "
+                       "draft_ids=%p d5=%ld d6=%ld draft_rows=%p dr5=%ld\n",
+                       (const void*)layers[5].hc_attn.norm.f32(),
+                       (const void*)layers[6].hc_attn.norm.f32(),
+                       (const void*)ss->mtp_.draft_ids,
+                       (long)((const char*)layers[5].hc_attn.norm.f32() -
+                              (const char*)ss->mtp_.draft_ids),
+                       (long)((const char*)layers[6].hc_attn.norm.f32() -
+                              (const char*)ss->mtp_.draft_ids),
+                       (const void*)ss->mtp_.draft_rows,
+                       (long)((const char*)layers[5].hc_attn.norm.f32() -
+                              (const char*)ss->mtp_.draft_rows));
+          std::fflush(stderr);
+        }
+      }
+if (GammaSubCount().fetch_add(1) < 12) {
+        std::uint32_t idx = 0, count = 0, non_ff = 0;
+        while (idx < per &&
+               std::memcmp(q + idx, slice.data() + idx, sizeof(float)) == 0)
+          ++idx;
+        // Byte-exact diff against the shadow (word cmp lies if only bytes
+        // 1-3 of a float move).
+        const unsigned char* qb = reinterpret_cast<const unsigned char*>(q);
+        const unsigned char* sb = slice_bytes.data();
+        std::size_t bfirst = 0, bcount = 0;
+        for (std::size_t b = 0; b < per * sizeof(float); ++b)
+          if (qb[b] != sb[b]) {
+            if (bcount == 0)
+              bfirst = b;
+            ++bcount;
+          }
+        std::fprintf(stderr,
+                     "[gufo-nan] WATCH2-DIFF site=%s after=%u layer=%zu "
+                     "kind=%d bytes %zu..%zu count=%zu word[%u]=%08x->%08x\n",
+                     where, il_after, w, k, bfirst / 4, bfirst / 4 + 7,
+                     bcount, idx, *reinterpret_cast<const std::uint32_t*>(qb + (bfirst & ~3U)),
+                     *reinterpret_cast<const std::uint32_t*>(sb + (bfirst & ~3U)));
+        std::fflush(stderr);
+        std::uint32_t idxs[48];
+        std::uint32_t shown = 0;
+        for (std::uint32_t i = 0; i < per; ++i)
+          if (std::memcmp(q + i, slice.data() + i, sizeof(float)) != 0) {
+            if (count < 48)
+              idxs[count] = i;
+            ++count;
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, slice.data() + i, sizeof(bits));
+            if (bits != 0xFFFFFFFFU)
+              ++non_ff;
+          }
+        std::uint32_t old_bits = 0, new_bits = 0;
+        std::memcpy(&old_bits, q + idx, sizeof(old_bits));
+        std::memcpy(&new_bits, slice.data() + idx, sizeof(new_bits));
+        std::string dump;
+        for (std::uint32_t j = 0; j < count && j < 48; ++j)
+          dump += std::to_string(idxs[j]) + ",";
+        char vals[9 * 11];
+        for (std::uint32_t j = 0; j < 9; ++j) {
+          std::uint32_t b = 0;
+          std::memcpy(&b, slice.data() + idx + j, sizeof(b));
+          std::snprintf(vals + j * 9, 10, "%08x ", b);
+        }
+        std::fprintf(stderr,
+                     "[gufo-nan] GAMMA-WATCH2 site=%s after_layer=%u "
+                     "layer=%zu kind=%d idx=%u count=%u non_ff=%u old=%08x "
+                     "new=%08x pass=%ld ntok=%u mode=%d ck=%zu run=%d\n",
+                     where, il_after, w, k, idx, count, non_ff, old_bits,
+                     new_bits, GammaPass().load(), n, mode_i, ck,
+                     gamma_watch_run_kind);
+        std::fprintf(stderr, "[gufo-nan] GAMMA-WATCH2 idxs=%s\n", dump.c_str());
+        std::fprintf(stderr, "[gufo-nan] GAMMA-WATCH2 words=%s\n", vals);
+      }
+      std::memcpy(const_cast<float*>(q), slice.data(), per * sizeof(float));
+    }
+  }
+}
+
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& body, std::string* error_msg,
                    bool synchronize) const {
@@ -4146,7 +4748,9 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     if (const auto it = session.graphs_.find(key);
         it != session.graphs_.end()) {
       exec = it->second;
+      gamma_watch_run_kind = 1;  // replay
     } else {
+      gamma_watch_run_kind = 2;  // capture
       // A warmed target shape may need its first graph or a replacement
       // after rollback storage was released. Queue this pass first, then
       // record identical commands while the GPU executes it. Short prefix
@@ -4212,6 +4816,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       return false;
     }
   } else {
+    gamma_watch_run_kind = 0;  // eager
     if (!body()) {
       return false;
     }
@@ -4263,6 +4868,54 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
     return false;
   }
+  // GammaWatch (GUFO_GAMMA_WATCH): mixer gammas are static weights and never
+  // legitimately move. Snapshot them and rescan on pass entry and exit, so
+  // the first mutation names the exact pass that wrote it — and whether it
+  // happened inside the pass or between passes. Diagnostic; inert no env.
+  struct GammaWatch {
+    const Executor* ex;
+    std::uint32_t n;
+    int mode_i;
+    std::size_t ck;
+    void scan(const char* where) {
+      if (!GammaWatchOn())
+        return;
+      // Entry/exit: the sub-sites carry the full diff; the coarse scan is
+      // just a canary that a mutation happened in this pass at all.
+      sub(where, 0);
+    }
+    void sub(const char* where, std::uint32_t il_after) {
+      ex->GammaSub(where, il_after, n, mode_i, ck);
+    }
+    bool ready_{false};
+  } gamma_watch{this, n, static_cast<int>(mode), checkpoints.size()};
+  GammaSourceSession() = const_cast<Session*>(&session);
+  gamma_watch.scan("entry");
+  // Self-test: with GUFO_GAMMA_SELFCAN, corrupt layer 5's attn gamma once
+  // (on pass 100) with a recognizable word. The watch MUST report it.
+  static std::atomic<long> selfcan_left{1};
+  if (std::getenv("GUFO_GAMMA_SELFCAN") != nullptr &&
+      selfcan_left.fetch_sub(1) > 0 && GammaWatchOn() && GammaSeeded() &&
+      n <= 8) {
+    const std::uint32_t dead = 0xDEADBEEFU;
+    float* g5 = const_cast<float*>(model_->layers()[5].hc_attn.norm.f32());
+    if (g5 != nullptr) {
+      (void)hipMemcpy(g5 + 44, &dead, sizeof(dead), hipMemcpyHostToDevice);
+      std::fprintf(stderr, "[gufo-nan] SELFCAN wrote gamma5[44]\n");
+      std::fflush(stderr);
+    }
+  }
+  struct GammaWatchExit {
+    const Executor* ex;
+    GammaWatch* w;
+    ~GammaWatchExit() {
+      (void)ex->GammaGuard();
+      if (GammaWatchOn()) {
+        w->scan("exit");
+        GammaPass().fetch_add(1);
+      }
+    }
+  } gamma_watch_exit{this, &gamma_watch};
   // A wide pass runs on the wide scratch set; ReleaseWidePasses() leaves it
   // mapped until the pass is done.
   struct WidePassScope {
@@ -4555,6 +5208,9 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   xn_q8_ready_ = xn_ready;
   mixed_q8_ready_ = mixed_ready;
   pending_combine_ = pending;
+  if (std::getenv("GUFO_EPTRACE") != nullptr) {
+    static long epr=0; if(epr++<80) std::fprintf(stderr,"[gufo-nan] PEND restore %d->\n", moe_pending?1:0), std::fflush(stderr);
+  }
   moe_pending_ = moe_pending;
   defer_residual_ = defer;
   res_deferred_ = deferred;
@@ -4630,6 +5286,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                half_only)) {
       return false;
     }
+    GammaSub("after_attnmix", il, n, -1, checkpoints.size());
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
@@ -4672,6 +5329,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           last_attention, false, true, pass_rows)) {
       return false;
     }
+    GammaSub("after_core", il, n, -1, checkpoints.size());
 
     const float* next_norm =
         il + 1 < c.num_layers
@@ -4689,6 +5347,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
+      GammaSub("fin_entry", il, n, -1, checkpoints.size());
       defer_residual_ =
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
@@ -4700,14 +5359,17 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           l.shexp_up.type == GgmlType::kQ8_0;
       Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
               &l.hc_ffn);
+      GammaSub("fin_comb_ffn", il, n, -1, checkpoints.size());
       if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
                  false, no_f32) ||
           !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
         return false;
+      GammaSub("fin_moe", il, n, -1, checkpoints.size());
       // The next layer's mixer follows in this pass (without a PLE step:
       // next_norm is null before a PLE layer).
       Combine(s_.res, next_norm, rows, next_inject,
               il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+      GammaSub("fin_comb_next", il, n, -1, checkpoints.size());
       HostNanScan(s_.res, static_cast<std::size_t>(rows) * c.HcDim(),
                   "res_next", il, rows, stream_);
       return true;
@@ -4752,6 +5414,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
     normed = next_norm != nullptr;
+    GammaSub("iter_end", il, n, -1, checkpoints.size());
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
     if (hook_ && prefill_phase && il + 1 < c.num_layers &&
@@ -4785,6 +5448,16 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                "checkpoint logits", error_msg))
       return false;
   }
+  // Containment: if the gammas drifted during this pass (the corruption
+  // bug), their products already poisoned this pass's activations. Restore
+  // happened inside the guard; abort before any head or sampler can consume
+  // the garbage. Narrow passes only — a full verify pass is cheap to fail,
+  // and wide passes do not observe this bug.
+  if (n <= 8 && GammaGuard()) {
+    AssignError(error_msg, "gamma drift contained");
+    return false;
+  }
+
   // Prefill catches up immediately from shared scratch. Only the short tail
   // needed across calls belongs to this session.
   const auto kept =
@@ -5651,12 +6324,28 @@ bool Executor::ReadVerificationRows(std::uint32_t row, std::span<float> logits,
     AssignError(error_msg, "invalid verification row");
     return false;
   }
-  return Check(hipMemcpyAsync(logits.data(), VerificationLogits() + row * vocab,
-                              logits.size_bytes(), hipMemcpyDeviceToHost,
-                              stream_),
-               "constrained verification row download", error_msg) &&
-         Check(hipStreamSynchronize(stream_), "constrained verification",
-               error_msg);
+  const bool ok =
+      Check(hipMemcpyAsync(logits.data(), VerificationLogits() + row * vocab,
+                           logits.size_bytes(), hipMemcpyDeviceToHost, stream_),
+            "constrained verification row download", error_msg) &&
+      Check(hipStreamSynchronize(stream_), "constrained verification",
+            error_msg);
+  if (std::getenv("GUFO_EPTRACE") != nullptr) {
+    std::size_t bad = 0;
+    for (const float f : logits)
+      bad += !std::isfinite(f);
+    static long evr = 0;
+    if (bad > 0 || evr++ < 20) {
+      std::fprintf(stderr,
+                   "[gufo-nan] RVR ok=%d row=%u rows=%u base=%p sel=%p "
+                   "dst=%p bad=%zu v0=%g\n",
+                   ok ? 1 : 0, row, rows, (const void*)VerificationLogits(),
+                   (const void*)selected_logits_, (const void*)logits.data(),
+                   bad, logits.empty() ? 0.0 : (double)logits[0]);
+      std::fflush(stderr);
+    }
+  }
+  return ok;
 }
 
 bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
@@ -5664,6 +6353,9 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     std::span<const std::int32_t> drafts,
                                     std::string* error_msg) const {
   const auto rows = predictions.size();
+  if (std::getenv("GUFO_EPTRACE") != nullptr && rows > 7) {
+    static long eg=0; if(eg++<60) std::fprintf(stderr,"[gufo-nan] MTPwide-greedy rows=%zu wide=%zu base=%p\n", rows, wide_rows_, (const void*)selected_logits_), std::fflush(stderr);
+  }
   if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr) {
     // A wide copy verification: rows of at most seven at a time, each with
@@ -5770,6 +6462,9 @@ bool Executor::SampledMtpCandidates(
     const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
     std::string* error_msg) const {
   const auto rows = output.size();
+  if (std::getenv("GUFO_EPTRACE") != nullptr && rows > 7) {
+    static long es=0; if(es++<60) std::fprintf(stderr,"[gufo-nan] MTPwide-sampled rows=%zu wide=%zu base=%p\n", rows, wide_rows_, (const void*)selected_logits_), std::fflush(stderr);
+  }
   if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr &&
       CanCompactWideVerification(sampler, rows)) {

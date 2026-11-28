@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/gguf_reader.hpp>
@@ -1241,7 +1242,25 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // planned greedy batch keeps the planned width as its cap. The controller
   // still backs off to AR.
   std::uint32_t drafts = 0;
-  if (MtpEnabled() && cap > 1) {
+  // (diagnostic, env gated) one-shot identity banner so journal lines can be
+  // attributed to an exact build, plus a trace of the constrained gate.
+  if (std::getenv("GUFO_EPTRACE") != nullptr) {
+    static bool banner = false;
+    if (!banner) {
+      banner = true;
+      std::fprintf(stderr, "[gufo-nan] BIN w42\n");
+      std::fflush(stderr);
+    }
+  }
+  // A sampler holding a grammar constraint (tool-calls) keeps the cycle
+  // autoregressive: under a module-installed HC window policy, the wide
+  // MTP verify passes can produce non-finite verification rows (the verify
+  // logits for the chain rows arrive as sNaN), which a constrained sampler
+  // faithfully samples and rejects as an all-NaN distribution. Unconstrained
+  // requests, and every request without a policy module, keep the
+  // established speculative behavior. (nan-hunt fix candidate)
+  const bool spec_constrained = sampler.HasConstraint();
+  if (MtpEnabled() && cap > 1 && !spec_constrained) {
     drafts = batch_drafts ? std::min<std::uint32_t>(*batch_drafts, cap - 1)
                           : draft_length_.Choose(
                                 static_cast<std::uint32_t>(cap - 1),
@@ -1255,6 +1274,17 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (width == 0) {
     result->stop = true;
     return true;
+  }
+  if (std::getenv("GUFO_EPTRACE") != nullptr) {
+    std::size_t bad = 0;
+    for (const float f : logits_)
+      bad += !std::isfinite(f);
+    static long ea = 0;
+    if (bad > 0 || ea++ < 20) {
+      std::fprintf(stderr, "[gufo-nan] ENG anchor ptr=%p n=%zu bad=%zu\n",
+                   (const void*)logits_.data(), logits_.size(), bad);
+      std::fflush(stderr);
+    }
   }
   const auto anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
   auto anchor_logprobs =
@@ -1296,6 +1326,19 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->sampled = sampled;
   pending->gpu_greedy = gpu_greedy;
   pending->gpu_verification = gpu_verification;
+  // (diagnostic, env gated) trace the speculative shape and the moments the
+  // grammar constraint flips, to correlate a birth with its exact cycle.
+  if (std::getenv("GUFO_EPTRACE") != nullptr) {
+    static long ncy = 0;
+    static int last_con = -1;
+    const int con = sampler.HasConstraint() ? 1 : 0;
+    if (++ncy <= 30 || con != last_con) {
+      std::fprintf(stderr, "[gufo-nan] ENG cyc=%ld width=%u constrained=%d\n",
+                   ncy, pending->width, con);
+      std::fflush(stderr);
+    }
+    last_con = con;
+  }
   if (!gpu_verification &&
       verify_logits_.size() < exec.max_speculative() * model_->VocabSize()) {
     verify_logits_.resize(exec.max_speculative() * model_->VocabSize());
@@ -1480,6 +1523,17 @@ bool Session::FinishDecode(const DecodeRequest& request,
     }
     if (sampled) {
       std::optional<MtpVerification> compact;
+      if (std::getenv("GUFO_EPTRACE") != nullptr) {
+        static long et = 0;
+        if (k <= 2 || et++ < 20) {
+          std::fprintf(stderr,
+                       "[gufo-nan] TRY keep=%u k=%u gpuver=%d cpu_rows=%d "
+                       "constrained=%d\n",
+                       keep, k, gpu_verification ? 1 : 0, cpu_rows ? 1 : 0,
+                       sampler.HasConstraint() ? 1 : 0);
+          std::fflush(stderr);
+        }
+      }
       if (gpu_verification && !cpu_rows) {
         compact = TryVerifyMtpProposal(candidates[keep - 1], kMtpCandidates,
                                        vocab, proposals[keep - 1], sampler);
@@ -1495,9 +1549,29 @@ bool Session::FinishDecode(const DecodeRequest& request,
       }
       const auto verified =
           compact ? *compact
-                  : VerifyMtpProposal(std::span<const float>(verify_logits_)
-                                          .subspan((keep - 1) * vocab, vocab),
-                                      proposals[keep - 1], sampler);
+                  : ([&]() {
+                      if (std::getenv("GUFO_EPTRACE") != nullptr) {
+                        const auto* p =
+                            verify_logits_.data() + (keep - 1) * vocab;
+                        std::size_t bad = 0;
+                        for (std::size_t i = 0; i < vocab; ++i)
+                          bad += !std::isfinite(p[i]);
+                        static long ed = 0;
+                        if (bad > 0 || ed++ < 20) {
+                          std::fprintf(stderr,
+                                       "[gufo-nan] DIRECT keep=%u ptr=%p "
+                                       "bad=%zu gpuver=%d cpu_rows=%d\n",
+                                       keep, (const void*)p, bad,
+                                       gpu_verification ? 1 : 0,
+                                       cpu_rows ? 1 : 0);
+                          std::fflush(stderr);
+                        }
+                      }
+                      return VerifyMtpProposal(
+                          std::span<const float>(verify_logits_)
+                              .subspan((keep - 1) * vocab, vocab),
+                          proposals[keep - 1], sampler);
+                    })();
       const auto token = static_cast<std::int32_t>(verified.token);
       const bool accepted = verified.accepted;
       if (is_stop(token)) {
@@ -1512,6 +1586,9 @@ bool Session::FinishDecode(const DecodeRequest& request,
       sampler.Accept(static_cast<sampling::TokenId>(token));
       ++keep;
       continue;
+    }
+    if (std::getenv("GUFO_EPTRACE") != nullptr) {
+      static long ev = 0; if(ev++<200) std::fprintf(stderr,"[gufo-nan] ENG verify ptr=%p keep=%u\n",(const void*)(verify_logits_.data()+(keep-1)*vocab), keep), std::fflush(stderr);
     }
     const auto decision = VerifyDraft(std::span<const float>(verify_logits_)
                                           .subspan((keep - 1) * vocab, vocab),
@@ -1643,6 +1720,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   if (pending.lookup != 0)
     model_->batch_policy_.SkipCycle();
+  if (std::getenv("GUFO_EPTRACE") != nullptr) {
+    static long ef = 0;
+    if ((pending.speculative && pending.chain.size() <= 3) || ef++ < 20)
+      std::fprintf(stderr,"[gufo-nan] ENG fwd spec=%d gpuver=%d chain=%zu\n", pending.speculative?1:0, pending.gpu_verification?1:0, pending.chain.size()), std::fflush(stderr);
+  }
   float* logits = !pending.speculative       ? logits_.data()
                   : pending.gpu_verification ? nullptr
                                              : verify_logits_.data();

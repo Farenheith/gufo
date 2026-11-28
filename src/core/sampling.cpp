@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -496,6 +497,17 @@ static SamplingDistribution DistributionWithPenalties(
     }
   }
   if (candidates.empty()) {
+    if (std::getenv("GUFO_EPTRACE") != nullptr) {
+      std::size_t nf = 0, fi = 0; int kind = 0;
+      for (std::size_t i = 0; i < logits.size(); ++i)
+        if (!std::isfinite(static_cast<double>(logits[i]))) {
+          if (nf == 0) { fi = i; kind = std::isnan(static_cast<double>(logits[i])) ? 1 : 2; }
+          ++nf;
+        }
+      std::fprintf(stderr, "[gufo-nan] NOFINITE site1 n=%zu bad=%zu first=%zu kind=%s\n",
+                   logits.size(), nf, fi, kind == 1 ? "nan" : "inf");
+      std::fflush(stderr);
+    }
     throw std::runtime_error("logit distribution contains no finite values");
   }
 
@@ -865,17 +877,28 @@ SamplingDistribution SamplerState::DistributionFromCandidates(
   auto working = *this;
   auto& candidates = working.candidate_scratch_;
   candidates.reserve(logits.size());
+  std::size_t s2_bad = 0, s2_tot = 0; long s2_tok = -1;
   for (const auto& candidate : logits) {
-    if (!std::isfinite(candidate.value))
+    ++s2_tot;
+    if (!std::isfinite(candidate.value)) {
+      if (s2_bad == 0) s2_tok = static_cast<long>(candidate.token);
+      ++s2_bad;
       continue;
+    }
     const double adjusted = AdjustedLogit(candidate.token, candidate.value);
     if (!std::isfinite(adjusted))
       throw std::runtime_error(
           "sampling penalties produced a non-finite logit");
     candidates.push_back({candidate.token, adjusted});
   }
-  if (candidates.empty())
+  if (candidates.empty()) {
+    if (std::getenv("GUFO_EPTRACE") != nullptr) {
+      std::fprintf(stderr, "[gufo-nan] NOFINITE site2 tot=%zu bad=%zu first_tok=%ld\n",
+                   s2_tot, s2_bad, s2_tok);
+      std::fflush(stderr);
+    }
     throw std::runtime_error("logit distribution contains no finite values");
+  }
   const auto keep =
       std::min(candidates.size(),
                std::max<std::size_t>(
@@ -1028,8 +1051,23 @@ SamplingDistribution SamplerState::DistributionConstrainedTopK(
       }
     }
   }
-  if (heap.empty())
+  if (heap.empty()) {
+    if (std::getenv("GUFO_EPTRACE") != nullptr) {
+      std::size_t nf = 0, fi = 0; int kind = 0;
+      for (std::size_t i = 0; i < logits.size(); ++i)
+        if (!std::isfinite(logits[i])) {
+          if (nf == 0) { fi = i; const double v = logits[i];
+            kind = std::isnan(v) ? 1 : (v > 0 ? 2 : 3); }
+          ++nf;
+        }
+      std::fprintf(stderr, "[gufo-nan] NOFINITE site3 n=%zu bad=%zu first=%zu kind=%s ptr=%p\n",
+                   logits.size(), nf, fi,
+                   kind == 1 ? "nan" : kind == 2 ? "+inf" : "-inf",
+                   (const void*)logits.data());
+      std::fflush(stderr);
+    }
     throw std::runtime_error("logit distribution contains no finite values");
+  }
   std::sort(heap.begin(), heap.end(), IsBetterProbability);
   working.FilterSelected();
   return working.SelectedDistribution();

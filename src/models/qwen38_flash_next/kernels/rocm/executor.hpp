@@ -297,6 +297,15 @@ public:
                       std::uint32_t count, bool pooled,
                       const qwen::vision::DeviceRope* rope, __half* destination,
                       hipStream_t stream) const;
+  /// Diagnostic (GUFO_GAMMA_WATCH): rescan the watched gamma slices mid-pass
+  /// and report the first divergence against the pass-entry snapshot.
+  // Verifies the HC norm gammas (static weights) against a master copy at
+  // every pass end and restores any that drifted. Active only when a
+  // flavors module owns the HC window (GetHcWindowOps non-null): the base
+  // GGUF path is untouched, byte for byte. GUFO_GAMMA_GUARD=0 disables.
+  bool GammaGuard() const;
+  void GammaSub(const char* where, std::uint32_t il_after, std::uint32_t n,
+                int mode_i, std::size_t ck) const;
 
   struct Options {
     /// Widest pass. Rows past `narrow_batch` take memory only while

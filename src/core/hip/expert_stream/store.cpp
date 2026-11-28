@@ -2,6 +2,7 @@
  * indices, so decode, prefill and speculative verification use the same
  * kernels and arithmetic as resident weights. */
 #include "src/core/hip/expert_stream/store.hpp"
+#include "src/core/hip/page_trip.hpp"
 
 #include <hip/hip_runtime_api.h>
 
@@ -165,6 +166,7 @@ bool MapClassPages(int device, ClassRange& range, uint64_t bytes,
       (void)hipMemRelease(page);
       break;
     }
+    gufo::mem::trip::Track(page, at + offset, "expert");
     pages.push_back(page);
   }
   hipMemAccessDesc access{};

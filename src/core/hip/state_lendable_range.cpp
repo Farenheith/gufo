@@ -1,4 +1,5 @@
 #include "src/core/hip/state_lendable_range.hpp"
+#include "page_trip.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -240,6 +241,7 @@ private:
       (void)hipGetLastError();
       return false;
     }
+    trip::Track(handle, page, "lend");
     int fd = -1;
     const bool mapped =
         hipMemSetAccess(page, kPageBytes, &pool_->access(), 1) == hipSuccess &&

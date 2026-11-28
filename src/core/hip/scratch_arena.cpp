@@ -1,4 +1,5 @@
 #include "src/core/hip/scratch_arena.hpp"
+#include "page_trip.hpp"
 
 #include <algorithm>
 
@@ -72,6 +73,7 @@ bool ScratchArena::MapRun(std::size_t first, std::size_t pages, Run* run,
     SetError(error, "scratch page map failed");
     return false;
   }
+  trip::Track(run->handle, at, "arena");
   if (hipMemSetAccess(at, bytes, &access_, 1) != hipSuccess) {
     (void)hipGetLastError();
     (void)hipMemUnmap(at, bytes);

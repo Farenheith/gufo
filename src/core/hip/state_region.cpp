@@ -1,4 +1,5 @@
 #include "src/core/hip/state_region.hpp"
+#include "page_trip.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -368,6 +369,7 @@ bool Region::ReplaceRun(std::size_t first, std::size_t count, bool copy,
     if (hipMemMap(base_ + p * kPageBytes, kPageBytes, 0, fresh[k], 0) ==
         hipSuccess) {
       pages_[p] = fresh[k];
+      trip::Track(fresh[k], base_ + p * kPageBytes, "region-fresh");
       written_here_[p] = true;
       shared_until_[p] = p * kPageBytes;
       ledger.AddMapped(kPageBytes);
@@ -505,6 +507,7 @@ std::vector<bool> Region::Restore(
         account_->OnUnmap(kPageBytes);
       continue;
     }
+    trip::Track(plan[p]->handle(), base_ + p * kPageBytes, "region-plan");
     if (!RemapBarrier::Clean(unmapped_at_[p]))
       remapped = true;
     pages_[p] = plan[p]->handle();
@@ -620,6 +623,7 @@ bool Region::MapPages(std::size_t rows, std::string* error, bool ahead) {
         SetError(error, "state page map failed");
         return false;
       }
+      trip::Track(handle, base_ + p * kPageBytes, "region-steal");
       pages_[p] = handle;
       mapped_[p] = true;
       written_here_[p] = true;

@@ -1,4 +1,5 @@
 #include "src/core/hip/state_shared_page.hpp"
+#include "page_trip.hpp"
 
 #include <algorithm>
 #include <map>
@@ -107,9 +108,18 @@ std::shared_ptr<ParkedPage> PagePark::Park(
       (RemapBarrier::Clean(clean_.front().second) || !room)) {
     slot = clean_.front().first;
     // Out of addresses: the caller's next barrier makes this one reach the
-    // page.
-    if (!RemapBarrier::Clean(clean_.front().second))
+    // page. With GUFO_PAGE_TRIP (held as the reviewed policy): drain the
+    // device first — mapping a still-dirty slot would give its page a
+    // second address while readers of the first one are live, which is how
+    // a page ends up serving two owners at once.
+    if (!RemapBarrier::Clean(clean_.front().second)) {
+      if (trip::On()) {
+        RemapBarrier::Settle();
+        (void)hipDeviceSynchronize();
+        (void)hipGetLastError();
+      }
       RemapBarrier::NoteRemap();
+    }
     clean_.pop_front();
     reused = true;
   }
@@ -136,6 +146,7 @@ std::shared_ptr<ParkedPage> PagePark::Park(
     clean_.emplace_front(slot, RemapBarrier::Stamp());
     return nullptr;
   }
+  trip::Track(page->handle(), address, "shared");
   if (hipMemSetAccess(address, kPageBytes, &pool_->access(), 1) != hipSuccess) {
     (void)hipGetLastError();
     // Mapped but unusable: unmapped by the next sweep.

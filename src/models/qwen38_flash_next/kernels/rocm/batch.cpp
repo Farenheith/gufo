@@ -130,6 +130,9 @@ void Executor::UseScratch(const Scratch& scratch) const {
   q8t_src_ = nullptr;
   half_src_ = nullptr;
   xn_half_ = false;
+  if (std::getenv("GUFO_EPTRACE") != nullptr) {
+    static long epb=0; if(epb++<80) std::fprintf(stderr,"[gufo-nan] PEND batch-reset\n"), std::fflush(stderr);
+  }
   moe_pending_ = false;
 }
 
