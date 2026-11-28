@@ -4673,10 +4673,15 @@ bool Executor::GammaGuard() const {
               }
               void* va = nullptr;
               hipMemGenericAllocationHandle_t h{};
-              hipError_t r1 = hipMemAddressReserve(&va, total, gran, 0, 0);
-              hipError_t r2 = r1 == hipSuccess ? hipMemCreate(&h, total, &prop, 0)
+              // V3: body-only mapping (no guard pages). Evidence: gamma is
+              // plain device memory (GAMMA-MEM type=2) and poison lands at
+              // the gamma's own offsets, so an in-place RO flip is the trap;
+              // the trailing PROT_NONE guard SetAccess was what failed
+              // (rc=1) in every prior variant — no copy was ever attempted.
+              hipError_t r1 = hipMemAddressReserve(&va, body, gran, 0, 0);
+              hipError_t r2 = r1 == hipSuccess ? hipMemCreate(&h, body, &prop, 0)
                                                : r1;
-              hipError_t r3 = r2 == hipSuccess ? hipMemMap(va, total, 0, h, 0)
+              hipError_t r3 = r2 == hipSuccess ? hipMemMap(va, body, 0, h, 0)
                                                : r2;
               if (r3 != hipSuccess) {
                 if (failed < 3)
@@ -4692,23 +4697,10 @@ bool Executor::GammaGuard() const {
               hipMemAccessDesc ad{};
               ad.location.type = hipMemLocationTypeDevice;
               ad.location.id = dev;
-              ad.flags = hipMemAccessFlagsProtNone;
-              const char* stg = "guard0";
-              hipError_t sres = hipMemSetAccess(va, gran, &ad, 1);
-              bool ok = sres == hipSuccess;
               ad.flags = hipMemAccessFlagsProtReadWrite;
-              stg = "rw-body";
-              if (ok)
-                sres = hipMemSetAccess(
-                    static_cast<std::uint8_t*>(va) + gran, body, &ad, 1);
-              ok = ok && sres == hipSuccess;
-              ad.flags = hipMemAccessFlagsProtNone;
-              stg = "guard1";
-              if (ok)
-                sres = hipMemSetAccess(static_cast<std::uint8_t*>(va) +
-                                           gran + body,
-                                       gran, &ad, 1);
-              ok = ok && sres == hipSuccess;
+              const char* stg = "rw-body";
+              hipError_t sres = hipMemSetAccess(va, body, &ad, 1);
+              bool ok = sres == hipSuccess;
               // Seed copy: try UVA-routed copy from the original VA first
               // (hipMemcpyDefault picks the path regardless of whether the
               // gamma lives in device or host-backed memory). Fall back to a
@@ -4717,8 +4709,7 @@ bool Executor::GammaGuard() const {
               hipError_t crc = hipSuccess;
               if (ok) {
                 stg = "copy-default";
-                crc = hipMemcpy(static_cast<std::uint8_t*>(va) + gran, old,
-                                raw, hipMemcpyDefault);
+                crc = hipMemcpy(va, old, raw, hipMemcpyDefault);
                 if (crc != hipSuccess) {
                   static std::uint8_t* pin = nullptr;
                   static std::size_t pin_cap = 0;
@@ -4741,8 +4732,7 @@ bool Executor::GammaGuard() const {
                     std::memcpy(pin, master.data() + (w2 * 2 + k2) * per,
                                 raw);
                     stg = "h2d-via-pinned";
-                    crc = hipMemcpy(static_cast<std::uint8_t*>(va) + gran,
-                                    pin, raw, hipMemcpyHostToDevice);
+                    crc = hipMemcpy(va, pin, raw, hipMemcpyHostToDevice);
                   } else {
                     stg = "no-pinned";
                   }
@@ -4760,7 +4750,23 @@ bool Executor::GammaGuard() const {
                 ++failed;
                 continue;
               }
-              *slot = static_cast<std::uint8_t*>(va) + gran;
+              // Flip to read-only AFTER seeding: the writer now faults
+              // red-handed; all readers (norm kernels + guard scans) keep
+              // working.
+              ad.flags = hipMemAccessFlagsProtRead;
+              stg = "ro-flip";
+              sres = hipMemSetAccess(va, body, &ad, 1);
+              if (sres != hipSuccess) {
+                if (failed < 6)
+                  std::fprintf(stderr,
+                               "[gufo-page] RO-TRAP V2 fail stage ro-flip "
+                               "setacc=%d w=%zu k=%d\n",
+                               static_cast<int>(sres), w2, k2);
+                (void)hipGetLastError();
+                ++failed;
+                continue;
+              }
+              *slot = va;
               if (old_vas.size() < w2 * 2 + k2 + 1)
                 old_vas.resize(w2 * 2 + k2 + 1, nullptr);
               old_vas[w2 * 2 + k2] = old;
