@@ -1248,7 +1248,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     static bool banner = false;
     if (!banner) {
       banner = true;
-      std::fprintf(stderr, "[gufo-nan] BIN w42\n");
+      std::fprintf(stderr, "[gufo-nan] BIN w54\n");
       std::fflush(stderr);
     }
   }

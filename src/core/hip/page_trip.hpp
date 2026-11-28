@@ -1,7 +1,11 @@
-// Diagnostic ledger: tracks which VA each allocation handle is mapped at,
-// across every mapping site in the state-memory stack. A handle re-appearing
-// under a second VA is a page with two homes — the corruption signature
-// (weights reading another buffer's contents). Inert without GUFO_PAGE_TRIP.
+// Diagnostic ledger: every mapping in the state-memory stack is recorded as
+// a VA interval with its owning handle and site, and registered weight
+// ranges (Protect) are watched from both sides: a map touching a weight VA,
+// or the weight's own handle appearing at another address, are the hard
+// violations — that is how a page ends up serving two owners (weights
+// reading another buffer's contents). Handle sharing across VAs is by
+// design (SharedPage), so sharing alone is never reported. Inert without
+// GUFO_PAGE_TRIP.
 #ifndef GUFO_CORE_HIP_PAGE_TRIP_HPP
 #define GUFO_CORE_HIP_PAGE_TRIP_HPP
 
@@ -12,6 +16,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace gufo::mem::trip {
 
@@ -20,41 +25,167 @@ inline bool On() {
   return on;
 }
 
+// The reviewed drain policy is separate from the ledger: witness runs must
+// be bookkeeping-only (device syncs elsewhere changed the failure).
+inline bool DrainPolicy() {
+  return On() && std::getenv("GUFO_PAGE_DRAIN") != nullptr;
+}
+
 inline std::mutex& Mutex() {
   static std::mutex m;
   return m;
 }
 
-inline std::map<std::uintptr_t, void*>& Homes() {
-  static std::map<std::uintptr_t, void*> homes;
-  return homes;
+struct Interval {
+  std::uintptr_t end;
+  std::uintptr_t handle;
+  const char* site;
+};
+
+inline std::map<std::uintptr_t, Interval>& Vas() {
+  static std::map<std::uintptr_t, Interval> vas;
+  return vas;
 }
 
-inline void Track(hipMemGenericAllocationHandle_t handle, void* address,
-                  const char* site) {
+inline constexpr std::uintptr_t kSentinel =
+    static_cast<std::uintptr_t>(-1);
+
+struct Guard {
+  std::uintptr_t begin;
+  std::uintptr_t end;
+  std::uintptr_t handle;
+  const char* name;
+};
+
+inline std::vector<Guard>& Guards() {
+  static std::vector<Guard> guards;
+  return guards;
+}
+
+// Registers a range the model reads forever (a weight tensor). Bookkeeping
+// only — never a HIP call: hipMemRetainAllocationHandle on a non-VMM
+// allocation faults (it cost one segfaulted backend), so the owner is a
+// sentinel and ANY map into the range is reported for interpretation.
+inline void Protect(void* address, std::size_t bytes, const char* name) {
+  if (!On() || address == nullptr || bytes == 0)
+    return;
+  const std::lock_guard lock(Mutex());
+  const auto begin = reinterpret_cast<std::uintptr_t>(address);
+  Guards().push_back({begin, begin + bytes, kSentinel, name});
+  Vas()[begin] = {begin + bytes, kSentinel, name};
+  std::fprintf(stderr,
+               "[gufo-page] PROTECT name=%s addr=%p bytes=%zu\n", name,
+               address, bytes);
+  std::fflush(stderr);
+}
+
+inline void CheckLocked(std::uintptr_t begin, std::uintptr_t end,
+                        std::uintptr_t handle, const char* site) {
+  for (const auto& g : Guards()) {
+    const bool overlaps = begin < g.end && end > g.begin;
+    if (overlaps) {
+      std::fprintf(stderr,
+                   "[gufo-page] TRIP HOME name=%s range=%llx..%llx touched by "
+                   "site=%s handle=%llx addr=%llx\n",
+                   g.name, static_cast<unsigned long long>(g.begin),
+                   static_cast<unsigned long long>(g.end), site,
+                   static_cast<unsigned long long>(handle),
+                   static_cast<unsigned long long>(begin));
+    }
+    if (!overlaps && g.handle != kSentinel && g.handle == handle) {
+      std::fprintf(stderr,
+                   "[gufo-page] TRIP BORROW name=%s handle=%llx mapped at "
+                   "site=%s addr=%llx while the weight home is live\n",
+                   g.name, static_cast<unsigned long long>(handle), site,
+                   static_cast<unsigned long long>(begin));
+    }
+  }
+  std::fflush(stderr);
+}
+
+// A host-issued store (memcpy/memset) whose destination crosses a guarded
+// weight range is the writer named red-handed: no mapping change, just a
+// base that points at the wrong home. Pure bookkeeping.
+inline void Store(const void* address, std::size_t bytes, const char* site) {
+  if (!On() || address == nullptr || bytes == 0)
+    return;
+  const std::lock_guard lock(Mutex());
+  const auto begin = reinterpret_cast<std::uintptr_t>(address);
+  for (const auto& g : Guards()) {
+    if (begin < g.end && begin + bytes > g.begin) {
+      std::fprintf(stderr,
+                   "[gufo-page] TRIP HOME-STORE name=%s range=%llx..%llx "
+                   "site=%s dest=%llx+%zu\n",
+                   g.name, static_cast<unsigned long long>(g.begin),
+                   static_cast<unsigned long long>(g.end), site,
+                   static_cast<unsigned long long>(begin), bytes);
+      std::fflush(stderr);
+    }
+  }
+}
+
+inline void Map(hipMemGenericAllocationHandle_t handle, void* address,
+                std::size_t bytes, const char* site) {
   if (!On())
     return;
   const std::lock_guard lock(Mutex());
-  auto*& home = Homes()[reinterpret_cast<std::uintptr_t>(handle)];
-  if (home == nullptr) {
-    home = address;
-    return;
+  const auto begin = reinterpret_cast<std::uintptr_t>(address);
+  CheckLocked(begin, begin + bytes,
+              reinterpret_cast<std::uintptr_t>(handle), site);
+  // A mapping replaces whatever interval covered this VA before: an overlap
+  // that outlives the unmap would be driver-level, reported elsewhere.
+  for (auto it = Vas().lower_bound(begin);
+       it != Vas().end() && it->first < begin + bytes;) {
+    if (it->second.end <= begin + bytes)
+      it = Vas().erase(it);
+    else
+      ++it;
   }
-  if (home != address) {
-    std::fprintf(stderr,
-                 "[gufo-page] TRIP handle=%p re-mapped site=%s old=%p "
-                 "new=%p\n",
-                 (void*)handle, site, home, address);
-    std::fflush(stderr);
-    home = address;
+  Vas()[begin] = {
+      begin + bytes, reinterpret_cast<std::uintptr_t>(handle), site};
+}
+
+inline void Unmap(void* address, std::size_t bytes, const char* site) {
+  if (!On())
+    return;
+  const std::lock_guard lock(Mutex());
+  const auto begin = reinterpret_cast<std::uintptr_t>(address);
+  const auto end = begin + bytes;
+  for (const auto& g : Guards()) {
+    if (begin < g.end && end > g.begin && g.handle != 0) {
+      std::fprintf(stderr,
+                   "[gufo-page] EVENT unmap site=%s addr=%llx..%llx touches "
+                   "live name=%s\n",
+                   site, static_cast<unsigned long long>(begin),
+                   static_cast<unsigned long long>(end), g.name);
+      std::fflush(stderr);
+    }
+  }
+  for (auto it = Vas().lower_bound(begin);
+       it != Vas().end() && it->first < end;) {
+    if (it->second.end <= end)
+      it = Vas().erase(it);
+    else
+      ++it;
   }
 }
 
+// A guard's handle being released while the weight home is live means the
+// physical page was handed to the pool's lifecycle: the slow fuse for the
+// same corruption the map-time checks catch at re-mapping.
 inline void Release(hipMemGenericAllocationHandle_t handle) {
   if (!On())
     return;
   const std::lock_guard lock(Mutex());
-  Homes().erase(reinterpret_cast<std::uintptr_t>(handle));
+  for (auto& g : Guards()) {
+    if (g.handle == reinterpret_cast<std::uintptr_t>(handle)) {
+      std::fprintf(stderr,
+                   "[gufo-page] TRIP GUARD-HANDLE-RELEASED name=%s handle="
+                   "%llx\n",
+                   g.name, reinterpret_cast<unsigned long long>(handle));
+      std::fflush(stderr);
+    }
+  }
 }
 
 }  // namespace gufo::mem::trip

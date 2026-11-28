@@ -43,6 +43,7 @@ public:
         continue;
       std::byte* page = base_ + p * kPageBytes;
       platform::UnmapDeviceFileAt(page, kPageBytes);
+      trip::Unmap(page, kPageBytes, "lend-destroy");
       (void)hipMemUnmap(page, kPageBytes);
       if (state_[p] == State::kCommitted) {
         ledger.RemoveLendable(kPageBytes);
@@ -145,7 +146,10 @@ public:
       // The CPU view first, then the GPU mapping: the page's memory goes
       // back to the driver only once both are gone.
       platform::UnmapDeviceFileAt(page, kPageBytes);
-      if (hipMemUnmap(page, kPageBytes) != hipSuccess) {
+      const hipError_t gone = hipMemUnmap(page, kPageBytes);
+      if (gone == hipSuccess)
+        trip::Unmap(page, kPageBytes, "lend-return");
+      if (gone != hipSuccess) {
         (void)hipGetLastError();
         // Still mapped for the GPU: give the CPU its view back and keep the
         // page. Without one the owner must never use it again, so it is
@@ -165,6 +169,7 @@ public:
       const auto handle = handles_[p];
       pool_->ClearHome(handle);
       index_.erase(handle);
+      trip::Release(handle);
       (void)hipMemRelease(handle);
       (void)hipGetLastError();
       handles_[p] = {};
@@ -241,7 +246,7 @@ private:
       (void)hipGetLastError();
       return false;
     }
-    trip::Track(handle, page, "lend");
+    trip::Map(handle, page, kPageBytes, "lend");
     int fd = -1;
     const bool mapped =
         hipMemSetAccess(page, kPageBytes, &pool_->access(), 1) == hipSuccess &&
@@ -258,6 +263,7 @@ private:
     }
     (void)hipGetLastError();
     platform::UnmapDeviceFileAt(page, kPageBytes);
+    trip::Unmap(page, kPageBytes, "lend-abort");
     (void)hipMemUnmap(page, kPageBytes);
     (void)hipGetLastError();
     return false;

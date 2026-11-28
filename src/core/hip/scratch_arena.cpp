@@ -69,14 +69,17 @@ bool ScratchArena::MapRun(std::size_t first, std::size_t pages, Run* run,
   void* at = base_ + first * kPage;
   if (hipMemMap(at, bytes, 0, run->handle, 0) != hipSuccess) {
     (void)hipGetLastError();
+    trip::Release(run->handle);
     (void)hipMemRelease(run->handle);
     SetError(error, "scratch page map failed");
     return false;
   }
-  trip::Track(run->handle, at, "arena");
+  trip::Map(run->handle, at, bytes, "arena");
   if (hipMemSetAccess(at, bytes, &access_, 1) != hipSuccess) {
     (void)hipGetLastError();
+    trip::Unmap(at, bytes, "arena-abort");
     (void)hipMemUnmap(at, bytes);
+    trip::Release(run->handle);
     (void)hipMemRelease(run->handle);
     SetError(error, "scratch page access failed");
     return false;
@@ -87,7 +90,9 @@ bool ScratchArena::MapRun(std::size_t first, std::size_t pages, Run* run,
 }
 
 void ScratchArena::UnmapRun(const Run& run) noexcept {
+  trip::Unmap(base_ + run.first * kPage, run.pages * kPage, "arena-free");
   (void)hipMemUnmap(base_ + run.first * kPage, run.pages * kPage);
+  trip::Release(run.handle);
   (void)hipMemRelease(run.handle);
   (void)hipGetLastError();
 }

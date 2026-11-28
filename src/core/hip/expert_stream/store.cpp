@@ -125,10 +125,14 @@ bool DevicePagesAvailable(int device) {
 /* Unmaps and releases `count` pages mapped from `at`. */
 void UnmapPages(uint8_t* at, const hipMemGenericAllocationHandle_t* pages,
                 size_t count) {
-  if (count)
+  if (count) {
+    gufo::mem::trip::Unmap(at, count * kPageBytes, "expert-out");
     (void)hipMemUnmap(at, count * kPageBytes);
-  for (size_t i = 0; i < count; ++i)
+  }
+  for (size_t i = 0; i < count; ++i) {
+    gufo::mem::trip::Release(pages[i]);
     (void)hipMemRelease(pages[i]);
+  }
   (void)hipGetLastError();
 }
 
@@ -163,10 +167,11 @@ bool MapClassPages(int device, ClassRange& range, uint64_t bytes,
     if (hipMemCreate(&page, kPageBytes, &prop, 0) != hipSuccess)
       break;
     if (hipMemMap(at + offset, kPageBytes, 0, page, 0) != hipSuccess) {
+      gufo::mem::trip::Release(page);
       (void)hipMemRelease(page);
       break;
     }
-    gufo::mem::trip::Track(page, at + offset, "expert");
+    gufo::mem::trip::Map(page, at + offset, kPageBytes, "expert");
     pages.push_back(page);
   }
   hipMemAccessDesc access{};

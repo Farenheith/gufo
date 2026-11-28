@@ -1,4 +1,5 @@
 #include "src/core/hip/state_page_pool.hpp"
+#include <cstdio>
 
 #include <algorithm>
 #include <chrono>
@@ -68,6 +69,7 @@ bool SupportsExport(hipMemAllocationProp prop) {
   (void)hipGetLastError();
   if (exported)
     platform::CloseDeviceFile(fd);
+  trip::Release(handle);
   (void)hipMemRelease(handle);
   return exported;
 }
@@ -167,6 +169,7 @@ PagePool::~PagePool() {
   Stop();
   for (auto* list : {&free_, &recycled_})
     for (const auto handle : *list) {
+      trip::Release(handle);
       (void)hipMemRelease(handle);
       StateLedger::Process().RemovePooled(kPageBytes);
     }
@@ -214,6 +217,20 @@ void PagePool::Release(hipMemGenericAllocationHandle_t handle) {
   }
   {
     std::lock_guard lock(mutex_);
+    // Double-release witness: one handle queued twice hands the same
+    // physical page to two owners on the next two Acquire()s — the shape
+    // that puts a weight tensor and a draft table on one page.
+    if (gufo::mem::trip::On() &&
+        (std::find(free_.begin(), free_.end(), handle) != free_.end() ||
+         std::find(recycled_.begin(), recycled_.end(), handle) !=
+             recycled_.end())) {
+      std::fprintf(stderr,
+                   "[gufo-page] TRIP DOUBLE-RELEASE handle=%llx pool=%p\n",
+                   static_cast<unsigned long long>(
+                       reinterpret_cast<std::uintptr_t>(handle)),
+                   static_cast<void*>(this));
+      std::fflush(stderr);
+    }
     recycled_.push_back(handle);
     StateLedger::Process().AddPooled(kPageBytes);
     --in_use_;
@@ -352,6 +369,7 @@ std::size_t PagePool::ReleaseFree(std::size_t bytes) {
     // A page the cache lent goes back to it; the cache gives up its own.
     if (ReturnHome(handle))
       continue;
+    trip::Release(handle);
     (void)hipMemRelease(handle);
     (void)hipGetLastError();
     released += kPageBytes;
@@ -377,7 +395,7 @@ std::byte* PagePool::AliasForCopy(hipMemGenericAllocationHandle_t handle) {
     (void)hipGetLastError();
     return nullptr;
   }
-  trip::Track(handle, address, "alias");
+  trip::Map(handle, address, kPageBytes, "alias");
   ++scratch_used_;
   if (hipMemSetAccess(address, kPageBytes, &access_, 1) != hipSuccess) {
     (void)hipGetLastError();
@@ -444,6 +462,7 @@ bool PagePool::SettleRemaps() {
   }
   if (aliases != 0) {
     // Idle here: nothing reads the aliases any more.
+    trip::Unmap(scratch_, aliases * kPageBytes, "alias-settle");
     (void)hipMemUnmap(scratch_, aliases * kPageBytes);
     (void)hipGetLastError();
     const std::lock_guard lock(fixup_mutex_);
@@ -606,8 +625,10 @@ void PagePool::Run() {
       lock.unlock();
       // A page the cache lent goes back to it: the cache still maps it, so
       // releasing it to the driver would free nothing.
-      if (!ReturnHome(handle))
+      if (!ReturnHome(handle)) {
+        trip::Release(handle);
         (void)hipMemRelease(handle);
+      }
       lock.lock();
       continue;
     }

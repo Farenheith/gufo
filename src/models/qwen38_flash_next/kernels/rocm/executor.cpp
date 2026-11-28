@@ -1,4 +1,8 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
+#include "src/mem/remap_barrier.hpp"
+#include <unistd.h>
+#include <fcntl.h>
+#include "src/core/hip/page_trip.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1926,7 +1930,15 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     s->mtp_pooled_regions_.push_back(state.region(ids.block_k));
     if (layout.mtp_draft_rows) {
       s->mtp_.draft_rows = state.data<std::uint8_t>(*layout.mtp_draft_rows);
+      gufo::mem::trip::Store(s->mtp_.draft_rows,
+                             speculative::kDraftVocabExtraRows *
+                                 model_->output_row_bytes(),
+                             "resolve-draft-rows");
       s->mtp_.draft_ids = state.data<std::int32_t>(layout.mtp_draft_ids);
+      gufo::mem::trip::Store(
+          s->mtp_.draft_ids,
+          speculative::kDraftVocabExtraRows * sizeof(std::int32_t),
+          "resolve-draft-ids");
     }
   }
   // The zero fills above run on the null stream; nothing may read the new
@@ -1944,6 +1956,24 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   return s;
 }
 
+namespace {
+// Demand-mapped state pages reach new homes while serving: after a remap
+// the GPU still translates the old addresses for a while (RemapBarrier
+// documents that only settling drops the cached translations). Writes on
+// the hot speculative path would then land in the previous owner's
+// physical pages — which is how draft-table clears poisoned weight
+// tensors. Settling when a remap is pending is the barrier's own rule,
+// applied to the model thread between its launches; with no pending
+// remap the check is two atomic loads.
+void QuiesceForPendingRemap(const char* site) {
+  if (gufo::mem::RemapBarrier::Pending()) {
+    if (gufo::mem::trip::On())
+      std::fprintf(stderr, "[gufo-page] SETTLE site=%s\n", site);
+    gufo::mem::RemapBarrier::Settle();
+  }
+}
+}  // namespace
+
 bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
                                std::span<const std::int32_t> ids,
                                std::string* error_msg) const {
@@ -1957,12 +1987,17 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
   }
   const auto& output = model_->draft_source();
   const std::size_t row_bytes = model_->output_row_bytes();
+  QuiesceForPendingRemap("append-draft");
   for (std::size_t i = 0; i < ids.size(); ++i) {
     if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= output.rows) {
       AssignError(error_msg, "draft table token out of range");
       return false;
     }
     // The ID goes by value, so no host buffer has to outlive the call.
+    gufo::mem::trip::Store(session.mtp_.draft_rows + (first + i) * row_bytes,
+                           row_bytes, "append-draft-row");
+    gufo::mem::trip::Store(session.mtp_.draft_ids + first + i,
+                           sizeof(std::int32_t), "append-draft-id");
     if (!Check(hipMemcpyAsync(session.mtp_.draft_rows + (first + i) * row_bytes,
                               static_cast<const std::uint8_t*>(output.data) +
                                   static_cast<std::size_t>(ids[i]) * row_bytes,
@@ -1985,6 +2020,11 @@ bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
     return false;
   }
   // Stale rows stay; an ID of -1 masks the slot.
+  QuiesceForPendingRemap("clear-draft");
+  gufo::mem::trip::Store(
+      session.mtp_.draft_ids + first,
+      (speculative::kDraftVocabExtraRows - first) * sizeof(std::int32_t),
+      "clear-draft");
   return first == speculative::kDraftVocabExtraRows ||
          Check(hipMemsetAsync(session.mtp_.draft_ids + first, 0xFF,
                               (speculative::kDraftVocabExtraRows - first) *
@@ -4440,6 +4480,26 @@ std::atomic<long>& GammaSubCount() {
 }
 }  // namespace
 
+namespace {
+// Unified APUs map device pages into the process page tables, so a page's
+// physical frame is readable from pagemap: an identity check no HIP API can
+// fake. Two live VAs over one PFN is a page with two homes, witnessed
+// without touching the stream or the driver's mapping code.
+[[nodiscard]] unsigned long long PfnOf(void* va) {
+  static int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  if (fd < 0 || va == nullptr)
+    return 0;
+  unsigned long long entry = 0;
+  const auto off =
+      static_cast<off_t>((reinterpret_cast<std::uintptr_t>(va) >> 12) * 8);
+  if (pread(fd, &entry, sizeof(entry), off) != sizeof(entry))
+    return 0;
+  if ((entry >> 63) & 1ULL)  // page present
+    return entry & ((1ULL << 55) - 1);
+  return 0;  // swapped/absent: no identity claim either way
+}
+}  // namespace
+
 bool Executor::GammaGuard() const {
   // Only a flavors module creates the conditions that corrupt the gammas
   // (checkpoint-captured component-cache windows over the HC state), so the
@@ -4484,6 +4544,28 @@ bool Executor::GammaGuard() const {
           return false;
         }
       }
+    // With the page ledger armed, register every gamma as a protected
+    // weight home: from now on, any mapping that touches a gamma's VA, or
+    // the gamma's own handle appearing elsewhere, names the violating site.
+    if (gufo::mem::trip::On()) {
+      std::fprintf(stderr, "[gufo-page] SEED-COMPLETE, protecting\n");
+      std::fflush(stderr);
+      for (std::size_t w = 0; w < layers.size(); ++w)
+        for (int k = 0; k < 2; ++k) {
+          static const char* kinds[2] = {"hc_attn", "hc_ffn"};
+          char name[48];
+          std::snprintf(name, sizeof(name), "blk.%zu.%s_norm", w, kinds[k]);
+          float* m = master.data() + (w * 2 + k) * per;
+          (void)m;
+          const float* g = k == 0 ? layers[w].hc_attn.norm.f32()
+                                  : layers[w].hc_ffn.norm.f32();
+          std::fprintf(stderr, "[gufo-page] PROTECT-ENTER %s\n", name);
+          std::fflush(stderr);
+          gufo::mem::trip::Protect(const_cast<float*>(g),
+                                   per * sizeof(float),
+                                   strdup(name));  // NOLINT: process-lifetime
+        }
+    }
     std::fprintf(stderr,
                  "[gufo-nan] GAMMA-GUARD armed: %zu gammas, %zu KiB\n",
                  layers.size() * 2, total * sizeof(float) / 1024);
@@ -4511,6 +4593,105 @@ bool Executor::GammaGuard() const {
                      "[gufo-nan] GAMMA-GUARD restored layer=%zu kind=%d "
                      "first=%u\n", w, k, idx);
         std::fflush(stderr);
+        if (gufo::mem::trip::On()) {
+          // Birth witness: compare this gamma's frames with the draft
+          // table's. A shared PFN names the two-home page that the VA
+          // ledger proved is not created by any map event.
+          Session* bs = GammaSourceSession();
+          void* dtab = bs ? static_cast<void*>(bs->mtp_.draft_ids) : nullptr;
+          void* drows = bs ? static_cast<void*>(bs->mtp_.draft_rows) : nullptr;
+          const auto gp = reinterpret_cast<std::uintptr_t>(g);
+          std::fprintf(stderr,
+                       "[gufo-page] BIRTH layer=%zu kind=%d g=%p tab=%p "
+                       "rows=%p tab_pageoff=%#x rows_pageoff=%#x\n", w, k, g,
+                       dtab, drows,
+                       static_cast<unsigned>(
+                           reinterpret_cast<std::uintptr_t>(dtab) & 0xFFF),
+                       static_cast<unsigned>(
+                           reinterpret_cast<std::uintptr_t>(drows) & 0xFFF));
+          // Content identity: read the whole draft id table (4 KiB) and
+          // look for the first poisoned words of THIS gamma inside it. A
+          // hit proves the gamma page and the table page are one page
+          // (two addresses, one body) without trusting pagemap bits.
+          if (dtab != nullptr) {
+            static std::int32_t tabbuf[1024];
+            if (hipMemcpy(tabbuf, dtab,
+                          speculative::kDraftVocabExtraRows *
+                              sizeof(std::int32_t),
+                          hipMemcpyDeviceToHost) == hipSuccess) {
+              const auto* poison =
+                  reinterpret_cast<const std::int32_t*>(now.data());
+              const auto* clean = reinterpret_cast<const std::int32_t*>(m);
+              int found_q = -1, found_s = -1;
+              for (std::uint32_t q = idx; q + 8 <= per && found_q < 0; ++q) {
+                if (poison[q] == clean[q])
+                  continue;
+                for (std::uint32_t s = 0;
+                     s + 8 <= speculative::kDraftVocabExtraRows; ++s) {
+                  if (std::memcmp(tabbuf + s, poison + q,
+                                  8 * sizeof(std::int32_t)) == 0) {
+                    found_q = static_cast<int>(q);
+                    found_s = static_cast<int>(s);
+                    break;
+                  }
+                }
+              }
+              std::fprintf(stderr,
+                           "[gufo-page] CONTENT layer=%zu poison_at=%d "
+                           "found_in_tab_at=%d vals=[%d,%d,%d,%d,%d,%d,%d,%d] "
+                           "master=[%d,%d,%d,%d]\n",
+                           w, found_q, found_s,
+                           found_q >= 0 ? poison[found_q] : 0,
+                           found_q >= 0 ? poison[found_q + 1] : 0,
+                           found_q >= 0 ? poison[found_q + 2] : 0,
+                           found_q >= 0 ? poison[found_q + 3] : 0,
+                           found_q >= 0 ? poison[found_q + 4] : 0,
+                           found_q >= 0 ? poison[found_q + 5] : 0,
+                           found_q >= 0 ? poison[found_q + 6] : 0,
+                           found_q >= 0 ? poison[found_q + 7] : 0,
+                           clean[idx], clean[idx + 1], clean[idx + 2],
+                           clean[idx + 3]);
+            } else {
+              std::fprintf(stderr, "[gufo-page] CONTENT tab-read FAILED\n");
+            }
+          }
+          const std::size_t tab_pages =
+              (speculative::kDraftVocabExtraRows * sizeof(std::int32_t) +
+               4095) / 4096;
+          const auto tabp = reinterpret_cast<std::uintptr_t>(dtab);
+          const auto rowsp = reinterpret_cast<std::uintptr_t>(drows);
+          int hits = 0;
+          constexpr std::size_t kGammaPages = 40960 / 4096 + 1;
+          for (std::size_t pg = 0; pg < kGammaPages && hits < 4; ++pg) {
+            const auto pf = PfnOf(reinterpret_cast<void*>(gp + pg * 4096));
+            if (pf == 0)
+              continue;
+            for (std::size_t tp = 0; tp < tab_pages; ++tp) {
+              const auto tf = PfnOf(reinterpret_cast<void*>(tabp + tp * 4096));
+              if (tf != 0 && tf == pf) {
+                std::fprintf(stderr,
+                             "[gufo-page] TRIP SHARED-PFN gamma=%zu gpg=%llu "
+                             "tabpg=%llu pfn=%llu\n", w,
+                             static_cast<unsigned long long>(pg),
+                             static_cast<unsigned long long>(tp),
+                             static_cast<unsigned long long>(pf));
+                ++hits;
+              }
+            }
+            if (rowsp != 0) {
+              const auto rf = PfnOf(reinterpret_cast<void*>(rowsp + 0));
+              if (rf != 0 && rf == pf) {
+                std::fprintf(stderr,
+                             "[gufo-page] TRIP SHARED-PFN gamma=%zu gpg=%llu "
+                             "rows0 pfn=%llu\n", w,
+                             static_cast<unsigned long long>(pg),
+                             static_cast<unsigned long long>(pf));
+                ++hits;
+              }
+            }
+          }
+          std::fflush(stderr);
+        }
       }
       ++fixes;
       drifted = true;
@@ -4831,6 +5012,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
                        std::span<const std::int32_t> next) const {
+  QuiesceForPendingRemap("forward");
   // Only this call's PLE layer, or its first layer hook, may start the
   // prefetch of `next`.
   struct NextHint {

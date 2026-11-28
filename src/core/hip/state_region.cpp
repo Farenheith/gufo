@@ -205,6 +205,8 @@ void Region::ReleasePage(std::size_t p) {
 
 void Region::UnmapRun(std::size_t first, std::size_t end) {
   // One call for the run: each call waits for in-flight GPU work.
+  trip::Unmap(base_ + first * kPageBytes, (end - first) * kPageBytes,
+            "region-trim");
   (void)hipMemUnmap(base_ + first * kPageBytes, (end - first) * kPageBytes);
   // The device may go on reaching the old pages through these addresses
   // until it has been idle (RemapBarrier).
@@ -357,6 +359,7 @@ bool Region::ReplaceRun(std::size_t first, std::size_t count, bool copy,
   // Until the caller's SettleRemaps(): an unmap waits for device work in
   // flight, other threads' included.
   RemapBarrier::Hold();
+  trip::Unmap(base_ + first * kPageBytes, count * kPageBytes, "region-give");
   (void)hipMemUnmap(base_ + first * kPageBytes, count * kPageBytes);
   const auto stamp = RemapBarrier::Stamp();
   bool ok = true;
@@ -369,7 +372,7 @@ bool Region::ReplaceRun(std::size_t first, std::size_t count, bool copy,
     if (hipMemMap(base_ + p * kPageBytes, kPageBytes, 0, fresh[k], 0) ==
         hipSuccess) {
       pages_[p] = fresh[k];
-      trip::Track(fresh[k], base_ + p * kPageBytes, "region-fresh");
+      trip::Map(fresh[k], base_ + p * kPageBytes, kPageBytes, "region-fresh");
       written_here_[p] = true;
       shared_until_[p] = p * kPageBytes;
       ledger.AddMapped(kPageBytes);
@@ -507,7 +510,8 @@ std::vector<bool> Region::Restore(
         account_->OnUnmap(kPageBytes);
       continue;
     }
-    trip::Track(plan[p]->handle(), base_ + p * kPageBytes, "region-plan");
+    trip::Map(plan[p]->handle(), base_ + p * kPageBytes, kPageBytes,
+           "region-plan");
     if (!RemapBarrier::Clean(unmapped_at_[p]))
       remapped = true;
     pages_[p] = plan[p]->handle();
@@ -623,7 +627,7 @@ bool Region::MapPages(std::size_t rows, std::string* error, bool ahead) {
         SetError(error, "state page map failed");
         return false;
       }
-      trip::Track(handle, base_ + p * kPageBytes, "region-steal");
+      trip::Map(handle, base_ + p * kPageBytes, kPageBytes, "region-steal");
       pages_[p] = handle;
       mapped_[p] = true;
       written_here_[p] = true;

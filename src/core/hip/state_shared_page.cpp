@@ -83,8 +83,10 @@ PagePark::PagePark(std::shared_ptr<PagePool> pool) : pool_(std::move(pool)) {}
 
 PagePark::~PagePark() {
   for (std::size_t slot = 0; slot < slots_.size(); ++slot)
-    if (slots_[slot] != Slot::kClean)
+    if (slots_[slot] != Slot::kClean) {
+      trip::Unmap(Address(slot), kPageBytes, "park-destroy");
       (void)hipMemUnmap(Address(slot), kPageBytes);
+    }
   for (auto* chunk : chunks_)
     (void)hipMemAddressFree(chunk, kChunkPages * kPageBytes);
   (void)hipGetLastError();
@@ -113,7 +115,7 @@ std::shared_ptr<ParkedPage> PagePark::Park(
     // second address while readers of the first one are live, which is how
     // a page ends up serving two owners at once.
     if (!RemapBarrier::Clean(clean_.front().second)) {
-      if (trip::On()) {
+      if (trip::DrainPolicy()) {
         RemapBarrier::Settle();
         (void)hipDeviceSynchronize();
         (void)hipGetLastError();
@@ -146,7 +148,7 @@ std::shared_ptr<ParkedPage> PagePark::Park(
     clean_.emplace_front(slot, RemapBarrier::Stamp());
     return nullptr;
   }
-  trip::Track(page->handle(), address, "shared");
+  trip::Map(page->handle(), address, kPageBytes, "shared");
   if (hipMemSetAccess(address, kPageBytes, &pool_->access(), 1) != hipSuccess) {
     (void)hipGetLastError();
     // Mapped but unusable: unmapped by the next sweep.
@@ -213,6 +215,7 @@ std::size_t PagePark::Sweep() {
     while (j < stale_.size() && stale_[j] == stale_[j - 1] + 1 &&
            stale_[j] / kChunkPages == stale_[i] / kChunkPages)
       ++j;
+    trip::Unmap(Address(stale_[i]), (j - i) * kPageBytes, "park-sweep");
     (void)hipMemUnmap(Address(stale_[i]), (j - i) * kPageBytes);
     for (; i < j; ++i) {
       slots_[stale_[i]] = Slot::kClean;
