@@ -233,6 +233,7 @@ bool DefaultStages::RoutedExperts(const StageContext& ctx,
 void DefaultStages::MoeEpilogue(const StageContext& ctx,
                                 const MoeRouting& routing, float* out,
                                 bool half_down) const {
+  impl_->executor->GammaFineScan("in_epi_binder", ctx.layer.index());
   (void)routing;
   impl_->executor->MoeEpilogueRows(out, ctx.n_tokens, half_down);
 }

@@ -304,6 +304,10 @@ public:
   // flavors module owns the HC window (GetHcWindowOps non-null): the base
   // GGUF path is untouched, byte for byte. GUFO_GAMMA_GUARD=0 disables.
   bool GammaGuard() const;
+  // Env-gated (GUFO_MOE_FINE) mini-bisector: runs GammaGuard at named MoE
+  // sub-path boundaries so a BIRTH line reports the site that first saw the
+  // gamma drift. Inert without the variable.
+  bool GammaFineScan(const char* site, int layer = -1) const;
   void GammaSub(const char* where, std::uint32_t il_after, std::uint32_t n,
                 int mode_i, std::size_t ck) const;
 

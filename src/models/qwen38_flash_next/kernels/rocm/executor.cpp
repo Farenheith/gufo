@@ -4072,11 +4072,14 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
                                 std::uint32_t n_tokens,
                                 std::string* error_msg) const {
+  const int fine_l = static_cast<int>(&l - model_->layers().data());
+  (void)GammaFineScan("in_shared", fine_l);
   shexp_half_ready_ = false;
   if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
                   &l.shexp_down, error_msg)) {
     return false;
   }
+  (void)GammaFineScan("se_after_up", fine_l);
   if (shexp_half_ready_) {
     shexp_half_ready_ = false;
     if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out, n_tokens,
@@ -4084,15 +4087,21 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
       AssignError(error_msg, "shared expert F16 GEMM failed");
       return false;
     }
+    (void)GammaFineScan("se_after_down", fine_l);
     return true;
   }
-  return Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
+  const bool sh_down_ok =
+      Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
+  (void)GammaFineScan("se_after_down", fine_l);
+  return sh_down_ok;
 }
 
 bool Executor::DefaultMoeFfn(const DeviceLayer& l,
                              const ext::qwen::flash_next::MoeRouting& routing,
                              const float* x, float* out, std::uint32_t n_tokens,
                              std::string* error_msg) const {
+  (void)GammaFineScan("in_defmoe",
+                      static_cast<int>(&l - model_->layers().data()));
   const Config& c = config();
   const bool last_only = routing.last_only;
   // The shared expert (gated by the last router row) does not depend on
@@ -4313,6 +4322,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
 
 void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
                                bool half_down) const {
+  (void)GammaFineScan("in_epi");
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   static const bool ep_trace = std::getenv("GUFO_EPTRACE") != nullptr;
@@ -4500,6 +4510,14 @@ namespace {
 }
 }  // namespace
 
+namespace {
+// Which probe invocation last ran the guard scan (GUFO_MOE_FINE bisection);
+// printed on BIRTH lines so the writer stage is named at the site that first
+// saw the drift.
+const char* g_guard_site = "auto";
+int g_guard_layer = -1;  // stage layer of the last fine scan (-1 unknown)
+}  // namespace
+
 bool Executor::GammaGuard() const {
   // Only a flavors module creates the conditions that corrupt the gammas
   // (checkpoint-captured component-cache windows over the HC state), so the
@@ -4565,44 +4583,91 @@ bool Executor::GammaGuard() const {
                                    per * sizeof(float),
                                    strdup(name));  // NOLINT: process-lifetime
         }
-      // RO trap (GUFO_GAMMA_RO): flip the gammas' pages to read-only. Any
-      // kernel that writes them faults red-handed, and the fault names the
-      // VA — the deterministic proof of an in-place kernel writer (and the
-      // exact kernel on stacks that print the symbol). Legitimate writes
-      // (load, guard seeding) have already completed here.
+      // RO trap V2 (GUFO_GAMMA_RO): relocate every gamma into its own VMM
+      // allocation flanked by PROT_NONE guard pages, then point the tensor
+      // view at the copy. Any kernel that writes the gamma faults red-handed;
+      // with HIP_LAUNCH_BLOCKING=1 the faulting launch is the one that was
+      // just submitted, and AMD_LOG_LEVEL=3 names it on stderr. The guard's
+      // own scans follow the swapped pointer, so containment still works.
       if (std::getenv("GUFO_GAMMA_RO") != nullptr) {
+        std::fprintf(stderr, "[gufo-page] ENV HIP_LAUNCH_BLOCKING=%s\n",
+                     std::getenv("HIP_LAUNCH_BLOCKING") ? "SET" : "unset");
+        std::fflush(stderr);
         int dev = 0;
         (void)hipGetDevice(&dev);
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = dev;
         std::size_t gran = 0;
-        std::size_t flipped = 0, failed = 0;
-        for (std::size_t w = 0; w < layers.size(); ++w)
-          for (int k = 0; k < 2; ++k) {
-            const float* g = k == 0 ? layers[w].hc_attn.norm.f32()
-                                    : layers[w].hc_ffn.norm.f32();
-            if (g == nullptr)
-              continue;
-            const std::size_t raw = per * sizeof(float);
-            const auto base = reinterpret_cast<std::uintptr_t>(g);
-            const std::uintptr_t lo =
-                gran != 0 ? base & ~(static_cast<std::uintptr_t>(gran) - 1)
-                          : base & ~static_cast<std::uintptr_t>(4095);
-            const std::size_t span =
-                (base + raw) - lo + (gran != 0 ? gran : 4096);
-            hipMemAccessDesc desc{};
-            desc.location.type = hipMemLocationTypeDevice;
-            desc.location.id = dev;
-            desc.flags = hipMemAccessFlagsProtRead;
-            if (hipMemSetAccess(reinterpret_cast<void*>(lo), span, &desc, 1) ==
-                hipSuccess)
-              ++flipped;
-            else
-              ++failed;
-          }
-        std::fprintf(stderr,
-                     "[gufo-page] RO-TRAP armed: %zu gammas read-only, %zu "
-                     "failed (gran=%zu)\n",
-                     flipped, failed, gran);
-        std::fflush(stderr);
+        if (hipMemGetAllocationGranularity(
+                &gran, &prop, hipMemAllocationGranularityMinimum) !=
+                hipSuccess ||
+            gran == 0) {
+          std::fprintf(stderr, "[gufo-page] RO-TRAP V2: no granularity\n");
+          std::fflush(stderr);
+        } else {
+          const std::size_t raw = per * sizeof(float);
+          const std::size_t body = ((raw + gran - 1) / gran) * gran;
+          const std::size_t total = gran + body + gran;
+          std::size_t moved = 0, failed = 0;
+          for (std::size_t w2 = 0; w2 < layers.size(); ++w2)
+            for (int k2 = 0; k2 < 2; ++k2) {
+              void** slot =
+                  k2 == 0
+                      ? const_cast<void**>(&layers[w2].hc_attn.norm.data)
+                      : const_cast<void**>(&layers[w2].hc_ffn.norm.data);
+              void* old = *slot;
+              if (old == nullptr) {
+                ++failed;
+                continue;
+              }
+              void* va = nullptr;
+              hipMemAllocationHandle_t h{};
+              if (hipMemAddressReserve(&va, total, gran, 0, 0) !=
+                      hipSuccess ||
+                  hipMemCreate(&h, total, &prop, 0) != hipSuccess ||
+                  hipMemMap(va, total, 0, h, 0) != hipSuccess) {
+                (void)hipGetLastError();
+                ++failed;
+                continue;
+              }
+              hipMemAccessDesc ad{};
+              ad.location.type = hipMemLocationTypeDevice;
+              ad.location.id = dev;
+              ad.flags = hipMemAccessFlagsProtNone;
+              bool ok = hipMemSetAccess(va, gran, &ad, 1) == hipSuccess;
+              ad.flags = hipMemAccessFlagsProtReadWrite;
+              ok = ok && hipMemSetAccess(
+                             static_cast<std::uint8_t*>(va) + gran, body,
+                             &ad, 1) == hipSuccess;
+              ad.flags = hipMemAccessFlagsProtNone;
+              ok = ok && hipMemSetAccess(static_cast<std::uint8_t*>(va) +
+                                             gran + body,
+                                         gran, &ad, 1) == hipSuccess;
+              ok = ok &&
+                   hipMemcpy(static_cast<std::uint8_t*>(va) + gran, old, raw,
+                             hipMemcpyDeviceToDevice) == hipSuccess;
+              if (!ok) {
+                (void)hipGetLastError();
+                ++failed;
+                continue;
+              }
+              *slot = static_cast<float*>(
+                  static_cast<std::uint8_t*>(va) + gran);
+              if (moved < 2)
+                std::fprintf(stderr,
+                             "[gufo-page] RO-TRAP V2 moved layer=%zu kind=%d "
+                             "old=%p new=%p gran=%zu\n",
+                             w2, k2, old, *slot, gran);
+              ++moved;
+            }
+          std::fprintf(stderr,
+                       "[gufo-page] RO-TRAP V2 armed: %zu relocated, %zu "
+                       "failed\n",
+                       moved, failed);
+          std::fflush(stderr);
+        }
       }
     }
     std::fprintf(stderr,
@@ -4619,6 +4684,28 @@ bool Executor::GammaGuard() const {
       float* m = master.data() + (w * 2 + k) * per;
       if (g == nullptr)
         continue;
+      // Pointer-stability witness: the guard's master was copied through
+      // the gamma pointer captured at seed time. If the tensor view's
+      // `data` pointer has since changed, a content diff is a PHANTOM —
+      // the scan is reading a different buffer, not corrupted weights.
+      static std::vector<const float*> seed_ptr;
+      if (seed_ptr.empty()) {
+        seed_ptr.resize(layers.size() * 2, nullptr);
+        for (std::size_t w2 = 0; w2 < layers.size(); ++w2)
+          for (int k2 = 0; k2 < 2; ++k2)
+            seed_ptr[w2 * 2 + k2] =
+                k2 == 0 ? layers[w2].hc_attn.norm.f32()
+                        : layers[w2].hc_ffn.norm.f32();
+      }
+      if (seed_ptr[w * 2 + k] != nullptr && g != seed_ptr[w * 2 + k] &&
+          gufo::mem::trip::On()) {
+        std::fprintf(stderr,
+                     "[gufo-page] POINTER-SWAP layer=%zu kind=%d seed=%p "
+                     "now=%p\n",
+                     w, k, seed_ptr[w * 2 + k], g);
+        std::fflush(stderr);
+        seed_ptr[w * 2 + k] = g;  // report once per swap
+      }
       if (hipMemcpy(now.data(), g, per * sizeof(float),
                     hipMemcpyDeviceToHost) != hipSuccess)
         return drifted;
@@ -4641,8 +4728,10 @@ bool Executor::GammaGuard() const {
           void* drows = bs ? static_cast<void*>(bs->mtp_.draft_rows) : nullptr;
           const auto gp = reinterpret_cast<std::uintptr_t>(g);
           std::fprintf(stderr,
-                       "[gufo-page] BIRTH layer=%zu kind=%d g=%p tab=%p "
-                       "rows=%p tab_pageoff=%#x rows_pageoff=%#x\n", w, k, g,
+                       "[gufo-page] BIRTH layer=%zu kind=%d site=%s at_layer=%d "
+                       "g=%p tab=%p "
+                       "rows=%p tab_pageoff=%#x rows_pageoff=%#x\n", w, k,
+                       g_guard_site, g_guard_layer, g,
                        dtab, drows,
                        static_cast<unsigned>(
                            reinterpret_cast<std::uintptr_t>(dtab) & 0xFFF),
@@ -4730,6 +4819,140 @@ bool Executor::GammaGuard() const {
             }
           }
           std::fflush(stderr);
+          // Poison identity: hunt the longest poison runs byte-for-byte in
+          // the live runtime buffers. The buffer whose current bytes match
+          // is the writer's source. Reads are sized from the current pass,
+          // inside buffers carved for T >= n_tokens.
+          {
+            static int ident_done = 0;
+            if (!ident_done) {
+              ident_done = 1;
+              struct Cand {
+                const void* p;
+                std::size_t bytes;
+                const char* name;
+              };
+              std::vector<Cand> cands;
+              const auto add = [&](const void* p, std::size_t bytes,
+                                   const char* name) {
+                if (p != nullptr && bytes > 0)
+                  cands.push_back({p, std::min(bytes, std::size_t(8) << 20),
+                                   name});
+              };
+              const Config& cc = config();
+              const std::size_t slots_n =
+                  std::size_t(4) * cc.num_experts_used;
+              add(s_.ids, slots_n * 4 + 4096, "ids");
+              add(s_.rows_token,
+                  RoutedCompactRows(slots_n, cc.num_experts) * 4 + 4096,
+                  "rows_token");
+              add(s_.rows_slot,
+                  RoutedCompactRows(slots_n, cc.num_experts) * 4 + 4096,
+                  "rows_slot");
+              add(s_.routed_bounds, (cc.num_experts + 1) * 4, "routed_bounds");
+              add(s_.expert_counts, cc.num_experts * 4, "expert_counts");
+              add(s_.weights, slots_n * 4 + 4096, "route_weights");
+              add(s_.router, 4 * (cc.num_experts + 1) * 4, "router");
+              add(s_.gate_e, slots_n * cc.expert_ff * 2, "gate_e");
+              add(s_.up_e, slots_n * cc.expert_ff * 2, "up_e");
+              add(s_.down_e, slots_n * cc.hidden_size * 4, "down_e");
+              add(s_.shexp_up, 4 * cc.shared_expert_ff * 4, "shexp_up");
+              add(s_.shexp_out, 4 * cc.hidden_size * 4, "shexp_out");
+              add(s_.xn, 4 * per * 4, "xn");
+              add(s_.block_out, 4 * cc.hidden_size * 4, "block_out");
+              add(s_.res, 4 * per * 4, "res");
+              add(s_.mixed, 4 * cc.hidden_size * 4, "mixed");
+              add(s_.inject,
+                  4 * cc.hc_count * HcInjectParts(cc.hidden_size) * 4,
+                  "inject");
+              add(s_.lo, 4 * cc.hc_low_rank * 4, "lo");
+              add(drows, std::size_t(1) << 20, "draft_rows");
+              const auto* pw =
+                  reinterpret_cast<const std::uint32_t*>(now.data());
+              const auto* mw = reinterpret_cast<const std::uint32_t*>(m);
+              std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
+              for (std::uint32_t q = 0; q < per;) {
+                if (pw[q] == mw[q]) {
+                  ++q;
+                  continue;
+                }
+                std::uint32_t e = q;
+                while (e + 1 < per && pw[e + 1] != mw[e + 1])
+                  ++e;
+                // A pure -1 run matches every padded map by construction;
+                // only runs carrying real payload identify a source.
+                bool payload = false;
+                for (std::uint32_t v = q; v <= e && !payload; ++v)
+                  payload = pw[v] != 0xFFFFFFFFU;
+                if (e - q + 1 >= 8 && payload)
+                  runs.emplace_back(q, e - q + 1);
+                q = e + 1;
+              }
+              if (runs.size() > 4)
+                runs.resize(4);
+              // Canary liveness: stamp the gamma body, then hunt the
+              // stamp in every candidate buffer. A hit is an ALIAS, not a
+              // copy — the two addresses share one body right now.
+              std::uint32_t canary[16];
+              for (int cc2 = 0; cc2 < 16; ++cc2)
+                canary[cc2] = 0xC0FFEE00U + static_cast<std::uint32_t>(cc2);
+              const std::uint32_t stamp_at = idx < per - 32 ? idx : per - 32;
+              auto* gm = const_cast<float*>(g);
+              const bool stamped =
+                  hipMemcpy(gm + stamp_at, canary, sizeof(canary),
+                            hipMemcpyHostToDevice) == hipSuccess;
+              if (!stamped)
+                (void)hipGetLastError();
+              static std::vector<std::uint8_t> blob;
+              int reports = 0;
+              int alias_hits = 0;
+              for (const auto& cand : cands) {
+                blob.resize(cand.bytes);
+                if (hipMemcpy(blob.data(), const_cast<void*>(cand.p),
+                              cand.bytes, hipMemcpyDeviceToHost) !=
+                    hipSuccess)
+                  continue;
+                if (stamped && cand.bytes >= sizeof(canary)) {
+                  for (std::size_t o = 0;
+                       o + sizeof(canary) <= blob.size(); ++o) {
+                    if (std::memcmp(blob.data() + o, canary,
+                                    sizeof(canary)) == 0) {
+                      std::fprintf(
+                          stderr,
+                          "[gufo-page] CANARY-HIT layer=%zu buffer=%s+%zu "
+                          "(ALIAS)\n",
+                          w, cand.name, o);
+                      ++alias_hits;
+                      break;
+                    }
+                  }
+                }
+                for (const auto& rn : runs) {
+                  const std::size_t need = rn.second * 4;
+                  if (need > blob.size())
+                    continue;
+                  for (std::size_t o = 0; o + need <= blob.size(); ++o) {
+                    if (std::memcmp(blob.data() + o, pw + rn.first, need) ==
+                        0) {
+                      std::fprintf(
+                          stderr,
+                          "[gufo-page] IDENTITY layer=%zu run@%u len=%u "
+                          "HIT %s+%zu\n",
+                          w, rn.first, rn.second, cand.name, o);
+                      ++reports;
+                      break;
+                    }
+                  }
+                }
+              }
+              std::fprintf(stderr,
+                           "[gufo-page] IDENTITY layer=%zu runs=%zu "
+                           "candidates=%zu hits=%d aliases=%d stamped=%d\n",
+                           w, runs.size(), cands.size(), reports, alias_hits,
+                           stamped ? 1 : 0);
+              std::fflush(stderr);
+            }
+          }
           // Alias-liveness probe (one-shot class): stamp a canary into the
           // poisoned gamma VA and hunt it inside the draft bodies. A hit
           // means the two addresses still share one physical body right
@@ -4791,6 +5014,29 @@ bool Executor::GammaGuard() const {
                          hipMemcpyHostToDevice, stream_) != hipSuccess)
         return drifted;
     }
+  return drifted;
+}
+
+bool Executor::GammaFineScan(const char* site, int layer) const {
+  static const bool on = std::getenv("GUFO_MOE_FINE") != nullptr;
+  static bool fired = false;  // one birth is the whole witness; stay quiet
+  if (!on || fired)
+    return false;
+  hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(stream_, &st) != hipSuccess ||
+      st != hipStreamCaptureStatusNone)
+    return false;  // a D2H mid-capture would poison the graph itself
+  // The writer may ride the shared-expert SIDE stream; a main-stream D2H
+  // would slip past it in flight. Sync the whole device at the probe point.
+  if (hipDeviceSynchronize() != hipSuccess)
+    return false;
+  g_guard_site = site;
+  g_guard_layer = layer;
+  const bool drifted = GammaGuard();
+  g_guard_site = "auto";
+  g_guard_layer = -1;
+  if (drifted)
+    fired = true;
   return drifted;
 }
 
@@ -5635,8 +5881,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
               &l.hc_ffn);
       GammaSub("fin_comb_ffn", il, n, -1, checkpoints.size());
       if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
-                 false, no_f32) ||
-          !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
+                 false, no_f32))
+        return false;
+      (void)GammaFineScan("post_hcmix", static_cast<int>(il));
+      if (!Moe(l, s_.mixed, s_.block_out, rows, error_msg))
         return false;
       GammaSub("fin_moe", il, n, -1, checkpoints.size());
       // The next layer's mixer follows in this pass (without a PLE step:
@@ -7141,10 +7389,12 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (!HcMix(l.hc_ffn, s_.mtp_res, true, s_.mixed, s_.inject, tail_rows,
              error_msg) ||
       (trace && !copy_trace(s_.mixed + static_cast<std::size_t>(tail_rows - 1) *
-                                           c.hidden_size,
+                                          c.hidden_size,
                             trace->ffn_input))) {
     return false;
   }
+  (void)GammaFineScan("post_hcmix_tail",
+                      static_cast<int>(&l - model_->layers().data()));
   if (skipped != 0 && tail_rows == 2 &&
       !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
                             c.hidden_size * sizeof(float),

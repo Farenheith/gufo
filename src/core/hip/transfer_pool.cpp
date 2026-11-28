@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "src/core/hip/copy_engine.hpp"
+#include "src/core/hip/page_trip.hpp"
 #include "src/mem/remap_barrier.hpp"
 
 namespace gufo::hip {
@@ -269,6 +270,9 @@ cache::Completion TransferStream::Copy(void* destination, const void* source,
                                        std::size_t bytes,
                                        CopyDirection direction,
                                        std::size_t piece_bytes) {
+  // Witness: a guarded weight range named as the destination of any pooled
+  // (possibly beside-decode, sync-invisible) copy is the writer itself.
+  gufo::mem::trip::Store(destination, bytes, "transfer-stream");
   const auto stream = Native();
   if (!piece_bytes || (bytes && (!destination || !source)) ||
       (direction != CopyDirection::kDeviceToHost &&

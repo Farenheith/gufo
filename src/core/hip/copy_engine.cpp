@@ -1,5 +1,7 @@
 #include "src/core/hip/copy_engine.hpp"
 
+#include "src/core/hip/page_trip.hpp"
+
 #include <hip/hip_runtime.h>
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -36,6 +38,9 @@ public:
   }
   bool Copy(void* destination, const void* source, std::size_t bytes,
             Fence fence) noexcept override {
+    // Witness: SDMA writes land outside every stream sync; a guarded weight
+    // named here is the poison writer, red-handed, with size and source.
+    gufo::mem::trip::Store(destination, bytes, "sdma-engine");
     const hsa_signal_t signal{fence};
     // The engine decrements the signal once the copy lands.
     add_(signal, 1);
