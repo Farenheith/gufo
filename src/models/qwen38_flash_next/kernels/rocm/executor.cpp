@@ -1748,6 +1748,15 @@ bool Executor::CarveRowScratch(
   const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
   s.rows_token = i32(compact);
   s.rows_slot = i32(compact);
+  if (std::getenv("GUFO_MOE_FINE") != nullptr) {
+    std::fprintf(stderr,
+                 "[gufo-route] SCRATCH-GEOM tok=%p slot=%p ids=%p cnt=%p "
+                 "slots=%zu compact=%zu E=%zu\n",
+                 static_cast<void*>(s.rows_token),
+                 static_cast<void*>(s.rows_slot), static_cast<void*>(s.ids),
+                 nullptr, slots, compact, c.num_experts);
+    std::fflush(stderr);
+  }
   s.routed_tiles = i32(3 * RoutedTileCapacity(slots, c));
   s.weights = f32(slots);
   cursor = stage;
@@ -4891,7 +4900,36 @@ bool Executor::GammaGuard() const {
                            reinterpret_cast<std::uintptr_t>(dtab) & 0xFFF),
                        static_cast<unsigned>(
                            reinterpret_cast<std::uintptr_t>(drows) & 0xFFF));
-          // Content identity: read the whole draft id table (4 KiB) and
+                       // Poison geometry: dump dirty runs so the writer's stride,
+                       // width and fill value become visible.
+                       {
+                       int shown = 0;
+                       std::uint32_t q = 0;
+                       while (q < per && shown < 6) {
+                       if (now[q] == m[q]) {
+                       ++q;
+                       continue;
+                       }
+                       std::uint32_t r = q;
+                       while (r < per && now[r] != m[r])
+                       ++r;
+                       int all_ff = 1;
+                       for (std::uint32_t z = q; z < r; ++z)
+                       if (*reinterpret_cast<const std::uint32_t*>(&now[z]) !=
+                       0xFFFFFFFFu)
+                       all_ff = 0;
+                       std::fprintf(stderr,
+                       "[gufo-page] RUN layer=%zu at=%u len=%u "
+                       "w0=%#010x all_ff=%d\n",
+                       w, q, r - q,
+                       *reinterpret_cast<const std::uint32_t*>(&now[q]),
+                       all_ff);
+                       q = r;
+                       ++shown;
+                       }
+                       std::fflush(stderr);
+                       }
+                       // Content identity: read the whole draft id table (4 KiB) and
           // look for the first poisoned words of THIS gamma inside it. A
           // hit proves the gamma page and the table page are one page
           // (two addresses, one body) without trusting pagemap bits.
@@ -5195,7 +5233,7 @@ bool Executor::GammaFineScan(const char* site, int layer) const {
   if (fired || capturing)
     return false;  // a D2H mid-capture would poison the graph itself
   static long scan_seq = 0;
-  if (scan_seq < 4000) {
+  if (scan_seq < 60000) {
     std::fprintf(stderr, "[gufo-nan] SCAN %ld site=%s layer=%d ex=%p\n",
                  scan_seq++, site, layer, static_cast<const void*>(this));
     std::fflush(stderr);
