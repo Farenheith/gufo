@@ -1010,6 +1010,8 @@ private:
     std::int32_t* routed_cursors;
     std::int32_t* rows_token;
     std::int32_t* rows_slot;
+    ///< Entries allocated per rows_* array (RoutedCompactRows at build).
+    std::size_t compact_cap = 0;
     std::int32_t* routed_tiles;  ///< (expert | tile << 16) per launched tile
     float* weights;
     float* gate_e;

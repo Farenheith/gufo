@@ -6,6 +6,9 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace gufo::ext::qwen::flash_next {
 namespace {
 
@@ -209,6 +212,26 @@ bool DefaultStages::WaitRoutes(const StageContext& ctx) const {
 void DefaultStages::CompactRoutes(const StageContext& ctx,
                                   const MoeRouting& routing) const {
   const auto& s = routing.scratch;
+  if (std::getenv("GUFO_MOE_FINE") != nullptr) {
+    // Seam witness: this call writes rows_token/rows_slot up to
+    // RoutedCompactRows(n*used, E) entries. The arrays were sized for
+    // decode geometry; a prefill-size n overruns them onto whatever VA
+    // follows the scratch arena.
+    const std::size_t need = models::qwen38_flash_next::rocm::RoutedCompactRows(
+        static_cast<std::size_t>(ctx.n_tokens) * routing.used,
+        routing.num_experts);
+    static int seam_calls = 0;
+    if (need > s.compact_cap || seam_calls < 16 || (seam_calls & 511) == 0) {
+      std::fprintf(stderr,
+                   "[gufo-route] SEAM-COMPACT #%d n=%u used=%u E=%u "
+                   "need=%zu cap=%zu OVER=%d tok=%p\n",
+                   seam_calls, ctx.n_tokens, routing.used, routing.num_experts,
+                   need, s.compact_cap, need > s.compact_cap ? 1 : 0,
+                   static_cast<void*>(s.rows_token));
+      std::fflush(stderr);
+    }
+    ++seam_calls;
+  }
   models::qwen38_flash_next::rocm::RoutedCompact(
       routing.ids, s.expert_counts, s.routed_bounds, s.routed_cursors,
       s.rows_token, s.rows_slot, ctx.n_tokens, routing.used,

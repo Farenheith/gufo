@@ -1748,6 +1748,7 @@ bool Executor::CarveRowScratch(
   const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
   s.rows_token = i32(compact);
   s.rows_slot = i32(compact);
+  s.compact_cap = compact;
   if (std::getenv("GUFO_MOE_FINE") != nullptr) {
     std::fprintf(stderr,
                  "[gufo-route] SCRATCH-GEOM tok=%p slot=%p ids=%p cnt=%p "
@@ -4068,7 +4069,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       overlap,
       {s_.gate_e, s_.up_e, s_.down_e, s_.shexp_up, s_.shexp_gate, s_.shexp_out,
        s_.expert_counts, s_.routed_bounds, s_.routed_cursors, s_.rows_token,
-       s_.rows_slot, s_.routed_tiles}};
+       s_.rows_slot, s_.routed_tiles, s_.compact_cap}};
   // An override that forked the shared expert and failed still leaves the
   // main stream joined (the default joins before it returns).
   struct JoinGuard {
@@ -4259,8 +4260,12 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       // Wide-path compaction witness: the padded total (pad_bounds[E]) is
       // the exact high-water mark of rows_token/rows_slot writes. Anything
       // past the arena capacity overwrites whatever VA follows the scratch.
+      // Capture-safe: a D2H during graph capture aborts the capture.
+      hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+      (void)hipStreamIsCapturing(stream_, &cap);
       std::int32_t total = -1;
-      if (hipMemcpy(&total, s_.routed_bounds + c.num_experts, sizeof(total),
+      if (cap == hipStreamCaptureStatusNone &&
+          hipMemcpy(&total, s_.routed_bounds + c.num_experts, sizeof(total),
                     hipMemcpyDeviceToHost) == hipSuccess) {
         static unsigned hc_calls = 0u;
         if (total >= 40000 || hc_calls < 8u || (hc_calls & 511u) == 0u) {

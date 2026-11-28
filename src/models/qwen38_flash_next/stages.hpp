@@ -96,6 +96,8 @@ struct MoeScratch {
   std::int32_t* rows_token;
   std::int32_t* rows_slot;
   std::int32_t* routed_tiles;  ///< device tile map ((expert | tile << 16))
+  ///< Entries allocated per rows_* array; CompactRoutes must not exceed it.
+  std::size_t compact_cap = 0;
 };
 
 /// The routing a MoE FFN runs after: router logits, top-k ids and weights.
