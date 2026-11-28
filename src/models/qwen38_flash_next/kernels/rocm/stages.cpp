@@ -222,6 +222,10 @@ const void* DefaultStages::HalfRows(const StageContext& ctx, const float* x,
   return e.s_.x_half;
 }
 
+void DefaultStages::GammaProbe(const char* site, int layer) const {
+  impl_->executor->GammaFineScan(site, layer);
+}
+
 bool DefaultStages::RoutedExperts(const StageContext& ctx,
                                   const MoeRouting& routing, const float* x,
                                   float* out) const {

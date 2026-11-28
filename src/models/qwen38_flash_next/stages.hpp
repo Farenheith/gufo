@@ -183,6 +183,9 @@ public:
   /// F16 copy of `x` ([n_tokens][cols]), reused while it holds these rows.
   [[nodiscard]] const void* HalfRows(const StageContext& ctx, const float* x,
                                      std::uint32_t cols) const;
+  /// Witness only: full gamma drift scan from module-side probe points.
+  /// Inert unless GUFO_MOE_FINE is set in the host environment.
+  void GammaProbe(const char* site, int layer) const;
   /// The routed experts (WaitRoutes first) and the epilogue, once the
   /// shared expert is queued.
   bool RoutedExperts(const StageContext& ctx, const MoeRouting& routing,
