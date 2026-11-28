@@ -4370,6 +4370,7 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
     MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
                 c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
   }
+  (void)GammaFineScan("q_epikick");
 }
 
 bool Executor::KeepHiddenRow(Session& session, std::uint32_t row,
@@ -5173,12 +5174,32 @@ bool Executor::GammaGuard() const {
 bool Executor::GammaFineScan(const char* site, int layer) const {
   static const bool on = std::getenv("GUFO_MOE_FINE") != nullptr;
   static bool fired = false;  // one birth is the whole witness; stay quiet
-  if (!on || fired)
+  if (!on)
     return false;
   hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
-  if (hipStreamIsCapturing(stream_, &st) != hipSuccess ||
-      st != hipStreamCaptureStatusNone)
+  const bool capturing = hipStreamIsCapturing(stream_, &st) != hipSuccess ||
+                         st != hipStreamCaptureStatusNone;
+  // Heartbeat: name every site that really executes, with its capture state.
+  static const char* seen[48] = {nullptr};
+  static int seen_n = 0;
+  bool known = false;
+  for (int i = 0; i < seen_n; ++i)
+    if (seen[i] == site)
+      known = true;
+  if (!known && seen_n < 48) {
+    seen[seen_n++] = site;
+    std::fprintf(stderr, "[gufo-nan] FINE-EXEC site=%s capturing=%d fired=%d\n",
+                 site, static_cast<int>(capturing), static_cast<int>(fired));
+    std::fflush(stderr);
+  }
+  if (fired || capturing)
     return false;  // a D2H mid-capture would poison the graph itself
+  static long scan_seq = 0;
+  if (scan_seq < 4000) {
+    std::fprintf(stderr, "[gufo-nan] SCAN %ld site=%s layer=%d ex=%p\n",
+                 scan_seq++, site, layer, static_cast<const void*>(this));
+    std::fflush(stderr);
+  }
   // The writer may ride the shared-expert SIDE stream; a main-stream D2H
   // would slip past it in flight. Sync the whole device at the probe point.
   if (hipDeviceSynchronize() != hipSuccess)
