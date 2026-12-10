@@ -657,8 +657,12 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     pending_combine_ = {};
     const bool fused_inject = inject != nullptr && !m.inject.empty() &&
                               m.inject.type == GgmlType::kF32;
+    // As-stored Q4_K MTP mixers (ISTA blk.40, route b) skip this fused Q8
+    // launch: it reads down/up as Q8_0. They fall through to the separate
+    // combine + Dense() path below, which decodes Q4_K as stored.
     if (normed && p.mixer == &m && p.res == res && p.n == n_tokens &&
-        !half_only && !no_f32) {
+        !half_only && !no_f32 && m.down.type != GgmlType::kQ4_K &&
+        m.up.type != GgmlType::kQ4_K) {
       // The combine, both projections, SiLU and the epilogue in one launch,
       // with the outputs and producer-written Q8_1 rows of the kernels below.
       HcFusedMix mix{
@@ -744,7 +748,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       return false;
     }
   } else {
-    if (xn_half_) {
+    // W8A8 reads the down projection as Q8_0; as-stored Q4_K (ISTA blk.40,
+    // route b) falls through to Dense(), which decodes it.
+    if (xn_half_ && m.down.type != GgmlType::kQ4_K) {
       if (!W8A8Gemm(m.down.data, s_.xn_q8t, s_.lo, n_tokens, m.down.rows,
                     m.down.cols, stream_)) {
         AssignError(error_msg, "W8A8 mixer down projection failed");
