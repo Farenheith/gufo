@@ -197,6 +197,32 @@ extern "C" int qwen4exp_mmq_q8_0_dense(
     return qwen4exp_mmq_dense_impl<GGML_TYPE_Q8_0>("qwen4exp_mmq_q8_0_dense", W, X, out, M, N, K, stream);
 }
 
+// As-stored quantized dense projections (ISTA GSQ-RCO attention, route b:
+// the owner rejected upload-time re-encoding — "quants are all about using
+// less memory"). Both are one-liners on the generic dense_impl above; the
+// K%256 gate guards s01 = K/blck for the 256-element blocks.
+extern "C" int qwen4exp_mmq_iq4_xs_dense(
+        const void * W, const float * X, float * out,
+        int M, int N, int K, hipStream_t stream) {
+    if (K % 256 != 0) {
+        fprintf(stderr, "qwen4exp_mmq_iq4_xs_dense: K=%d is not a whole IQ4_XS block\n", K);
+        return -1;
+    }
+    return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ4_XS>(
+        "qwen4exp_mmq_iq4_xs_dense", W, X, out, M, N, K, stream);
+}
+
+extern "C" int qwen4exp_mmq_q4_K_dense(
+        const void * W, const float * X, float * out,
+        int M, int N, int K, hipStream_t stream) {
+    if (K % 256 != 0) {
+        fprintf(stderr, "qwen4exp_mmq_q4_K_dense: K=%d is not a whole Q4_K block\n", K);
+        return -1;
+    }
+    return qwen4exp_mmq_dense_impl<GGML_TYPE_Q4_K>(
+        "qwen4exp_mmq_q4_K_dense", W, X, out, M, N, K, stream);
+}
+
 template <ggml_type type>
 int qwen4exp_mmq_moe_impl(
         const char    * tag,
@@ -883,5 +909,7 @@ template void mul_mat_q_case<GGML_TYPE_Q5_1>(
 template void mul_mat_q_case<GGML_TYPE_Q5_K>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q6_K>(
+    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+template void mul_mat_q_case<GGML_TYPE_IQ4_XS>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 } // namespace qwen4exp_mmq

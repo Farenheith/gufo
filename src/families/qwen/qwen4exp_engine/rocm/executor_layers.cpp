@@ -175,6 +175,19 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
+  if (w.type == GgmlType::kIQ4_XS) {
+    // As-stored IQ4_XS dense projection (ISTA GSQ-RCO attention, route b:
+    // the owner rejected upload-time re-encoding). The MMQ dense entry
+    // quantizes x internally and tiles any width, decode included; the
+    // wide-batch tier routes through the same entry (DenseBatch).
+    if (qwen4exp_mmq_iq4_xs_dense(w.data, x, out, static_cast<int>(w.rows),
+                                  static_cast<int>(n_tokens),
+                                  static_cast<int>(w.cols), stream_) != 0) {
+      AssignError(error_msg, "IQ4_XS dense projection failed");
+      return false;
+    }
+    return true;
+  }
   if (w.f16_projection && DenseF16Route(w, n_tokens)) {
     // Wide batches of a BF16 projection uploaded as F16: the F16 WMMA
     // routes the Q8_0 projections take, in pieces of the staging rows.

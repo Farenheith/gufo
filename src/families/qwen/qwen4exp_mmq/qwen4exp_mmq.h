@@ -25,6 +25,27 @@ int qwen4exp_mmq_q8_0_dense(
     int           K,
     hipStream_t  stream);
 
+// As-stored quantized dense projections (ISTA GSQ-RCO, route b — no
+// re-encoding): the MMQ dense entry for IQ4_XS and Q4_K, any width.
+// K must be a whole 256-element block for both.
+int qwen4exp_mmq_iq4_xs_dense(
+    const void  * W_iq4_xs,
+    const float * X_f32,
+    float       * out_f32,
+    int           M,
+    int           N,
+    int           K,
+    hipStream_t  stream);
+
+int qwen4exp_mmq_q4_K_dense(
+    const void  * W_q4_K,
+    const float * X_f32,
+    float       * out_f32,
+    int           M,
+    int           N,
+    int           K,
+    hipStream_t  stream);
+
 int qwen4exp_mmq_q4_K_moe_pair_unique(const void* W_a, const void* W_b,
                                  const float* X_f32, const int32_t* ids,
                                  float* out_a, float* out_b, int M, int K,

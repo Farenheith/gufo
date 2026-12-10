@@ -796,6 +796,24 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   if (rows <= kDecodeRows || w.format_state != nullptr ||
       (&w == &model_->output() && !model_->output_q6k().empty()))
     return Dense(w, x, out, rows, error);
+  if (w.type == core::GgmlType::kIQ4_XS ||
+      w.type == core::GgmlType::kQ4_K) {
+    // As-stored quantized dense (ISTA GSQ-RCO attention, route b — no
+    // re-encoding): the MMQ dense entry quantizes x from its own pool (no
+    // scratch staging) and tiles the token axis, so no chunking here. K is
+    // a whole 256-element block for both formats (the entries gate it).
+    const int rc =
+        w.type == core::GgmlType::kIQ4_XS
+            ? qwen4exp_mmq_iq4_xs_dense(w.data, x, out,
+                                        static_cast<int>(w.rows),
+                                        static_cast<int>(rows),
+                                        static_cast<int>(w.cols), stream_)
+            : qwen4exp_mmq_q4_K_dense(w.data, x, out,
+                                      static_cast<int>(w.rows),
+                                      static_cast<int>(rows),
+                                      static_cast<int>(w.cols), stream_);
+    return rc == 0 || Fail(error, "quantized dense projection failed");
+  }
   if (w.type != core::GgmlType::kQ8_0) {
     SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
               stream_);
