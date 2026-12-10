@@ -154,23 +154,38 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     // kernel at decode widths.
     if (n_tokens <= kVecBatch && w.cols % 256 == 0) {
       Q8Input q;
-      if (!Quantize(x, n_tokens, w.cols, &q, error_msg))
-        return false;
-      if (qwen4exp_mmq_q4_K_dense_vec_preq(
+      if (Quantize(x, n_tokens, w.cols, &q, error_msg) &&
+          qwen4exp_mmq_q4_K_dense_vec_preq(
               w.data, q.data, out, static_cast<int>(w.rows),
               static_cast<int>(n_tokens), static_cast<int>(w.cols),
-              stream_) != 0) {
+              stream_) == 0) {
+        return true;
+      }
+      // vec_preq declined this shape: fall through. Trunk as-stored Q4_K
+      // tensors (ISTA GSQ-RCO attention, route b) reach this branch at
+      // decode widths and are not draft-head shapes.
+    }
+    if (n_tokens <= kDraftHeadRows && s_.draft_head_ids != nullptr) {
+      // Proven draft-head path: the moe_vec kernel with draft ids.
+      if (qwen4exp_mmq_moe_vec(static_cast<int>(GgmlType::kQ4_K), w.data, x,
+                               s_.draft_head_ids, out,
+                               static_cast<int>(w.rows),
+                               static_cast<int>(w.cols),
+                               static_cast<int>(n_tokens), 1, 1,
+                               stream_) != 0) {
         AssignError(error_msg, "Q4_K draft head projection failed");
         return false;
       }
       return true;
     }
-    if (n_tokens > kDraftHeadRows || s_.draft_head_ids == nullptr ||
-        qwen4exp_mmq_moe_vec(static_cast<int>(GgmlType::kQ4_K), w.data, x,
-                             s_.draft_head_ids, out, static_cast<int>(w.rows),
-                             static_cast<int>(w.cols),
-                             static_cast<int>(n_tokens), 1, 1, stream_) != 0) {
-      AssignError(error_msg, "Q4_K draft head projection failed");
+    // Everything else: trunk as-stored Q4_K at any width (ISTA GSQ-RCO,
+    // route b — no re-encoding). The dense MMQ entry quantizes x internally
+    // (with y-slack for sub-tile widths) and tiles any shape; the wide-batch
+    // tier routes through the same entry in DenseBatch.
+    if (qwen4exp_mmq_q4_K_dense(w.data, x, out, static_cast<int>(w.rows),
+                                static_cast<int>(n_tokens),
+                                static_cast<int>(w.cols), stream_) != 0) {
+      AssignError(error_msg, "Q4_K dense projection failed");
       return false;
     }
     return true;

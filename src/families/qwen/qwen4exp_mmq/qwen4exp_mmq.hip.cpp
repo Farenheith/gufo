@@ -132,7 +132,15 @@ int qwen4exp_mmq_dense_impl(
     const size_t nbytes_src1_q8_1 =
         ne13 * ne12 * ne11 * ne10_padded * y_block_size /
             y_values_per_block +
-        get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
+        get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq) +
+        // The y-tile load in mul_mat_q_process_tile reads mmq_x *
+        // MMQ_TILE_Y_K ints per k-slab with NO clamp (need_check=false);
+        // when ne11 < mmq_x the last slab overshoots the buffer end. The
+        // write-back clamps dst at j_max, so the overshoot only needs to
+        // stay inside the allocation: 16 KB of slack covers the widest
+        // tile (80 * MMQ_TILE_Y_K ints). As-stored dense entries with
+        // small N (decode widths on ISTA GSQ-RCO tensors) rely on this.
+        4096 * sizeof(int);
 
     ggml_hip_pool_alloc<char> src1_q8_1_pool(qwen4exp_pool_for_stream(ctx->device, stream), nbytes_src1_q8_1);
     char *src1_q8_1 = src1_q8_1_pool.get();
