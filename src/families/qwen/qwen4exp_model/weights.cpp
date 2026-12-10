@@ -29,6 +29,15 @@ struct Format {
       return {32, 24};
     case GgmlType::kIQ4_NL:
       return {32, 18};
+    // IQ4_XS is a standard 256-element / 136-byte GGUF block. The host must
+    // size it: TensorRef::RowBytes()/SizeBytes() drive Slice() offsets and the
+    // upload allocation, and the module's as-stored dense IQ4_XS projections
+    // (ISTA GSQ-RCO attention, route b) reach Copy() through the host path.
+    // Without this case RowBytes() returns 0 → a ~0-byte device allocation →
+    // the MMQ kernel reads out of bounds. The module's FlavorFormatOf already
+    // carries the same {256, 136} geometry for its expert route.
+    case GgmlType::kIQ4_XS:
+      return {256, 136};
     case GgmlType::kQ4_K:
       return {256, 144};
     case GgmlType::kQ5_K:
